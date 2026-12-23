@@ -1,0 +1,27 @@
+# bash scripts/docker.sh ile açılır; şifreler .env'den gelir
+name: ucus-aksama
+services:
+  oracle:
+    image: gvenzl/oracle-free:slim
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD:?}
+      APP_USER: ${APP_USER:?}
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?}
+    volumes: [oracle:/opt/oracle/oradata]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+  uygulama:
+    build: .
+    depends_on:
+      oracle: { condition: service_healthy }
+    environment:
+      APP_USER: ${APP_USER:?}
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?}
+      ORACLE_DSN: oracle:1521/FREEPDB1
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    ports: ["127.0.0.1:${PORT:-8010}:8010"]
+volumes:
+  oracle:

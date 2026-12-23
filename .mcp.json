@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "ucus-aksama": { "command": "bash", "args": ["scripts/mcp.sh"] }
+  }
+}
