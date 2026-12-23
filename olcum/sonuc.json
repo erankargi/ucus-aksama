@@ -1,0 +1,43 @@
+{
+  "ajanlar": {
+    "hak_grubu": 28,
+    "hak_cevabi": 26,
+    "kodla_uyusan": 26,
+    "mesaj_grubu": 28,
+    "mesaj_cevabi": 28,
+    "ozel_yolcu": 48,
+    "ozel_cevabi": 47,
+    "daha_uygunu_olan": 2,
+    "degistirdigi": 1,
+    "geri_cevrilen": 12
+  },
+  "istekler": [
+    {
+      "ajan": "haklar",
+      "istek": 72,
+      "hata": 4,
+      "orta_ms": 964,
+      "en_uzun_ms": 12073,
+      "girdi": 117066,
+      "cikti": 4641
+    },
+    {
+      "ajan": "mesaj",
+      "istek": 18,
+      "hata": 5,
+      "orta_ms": 1758,
+      "en_uzun_ms": 8090,
+      "girdi": 7475,
+      "cikti": 4468
+    },
+    {
+      "ajan": "yerlestirme",
+      "istek": 27,
+      "hata": 3,
+      "orta_ms": 1756,
+      "en_uzun_ms": 10946,
+      "girdi": 81536,
+      "cikti": 3219
+    }
+  ]
+}

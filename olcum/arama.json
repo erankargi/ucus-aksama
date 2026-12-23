@@ -1,0 +1,57 @@
+{
+  "sorular": {
+    "soru": 24,
+    "ilk_sirada": 23,
+    "ilk_beste": 23,
+    "maddesi_gelen": 24,
+    "kacan": [
+      {
+        "soru": "Uçağım arıza yüzünden üç buçuk saat geç vardı, para alabilir miyim?",
+        "dogru": [
+          "7/3"
+        ],
+        "bulunan": [
+          "8/1",
+          "8/3",
+          "7/1",
+          "6/2",
+          "10/1"
+        ]
+      }
+    ]
+  },
+  "yeni_sorular": {
+    "soru": 14,
+    "ilk_sirada": 9,
+    "ilk_beste": 12,
+    "maddesi_gelen": 13,
+    "kacan": [
+      {
+        "soru": "Aktarmalı biletimde son durağa beş saat geç vardım, hakkım ne?",
+        "dogru": [
+          "7/3"
+        ],
+        "bulunan": [
+          "10/1",
+          "9/1",
+          "8/3",
+          "7/1",
+          "17/1"
+        ]
+      },
+      {
+        "soru": "Milleriyle uçan yolcu da bu haklardan yararlanır mı?",
+        "dogru": [
+          "2/1"
+        ],
+        "bulunan": [
+          "9/1",
+          "9/2",
+          "16/2",
+          "13/2",
+          "11/2"
+        ]
+      }
+    ]
+  }
+}
