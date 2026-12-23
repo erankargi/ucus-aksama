@@ -1,0 +1,7 @@
+fastapi==0.168.4
+uvicorn==0.58.0
+oracledb==26.2.0
+httpx==0.29.0
+langgraph==1.3.6
+langgraph-oracledb==1.0.2
+mcp==2.4.1

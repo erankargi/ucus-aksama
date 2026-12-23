@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 110
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["E501"]  # satırı biçimlendirici böler; uzun metin ve SQL kalır
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"app/veri.py" = ["S311"]
+[tool.mypy]
+strict = true
+files = ["app"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
