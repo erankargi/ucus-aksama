@@ -6,8 +6,8 @@ gunluk=$(mktemp -d)
 bicim() { cd backend && .venv/bin/ruff format --check . && .venv/bin/ruff check -q . && .venv/bin/mypy; }
 # Testler üç parça hâlinde, ayrı Oracle kullanıcılarında aynı anda çalışır; yeni dosya "testler" parçasına düşer
 asistan() { cd backend && TEST_KULLANICI=ucus_test2 .venv/bin/pytest -q -p no:cacheprovider tests/test_asistan.py tests/test_api.py; }
-ambar() { cd backend && TEST_KULLANICI=ucus_test3 .venv/bin/pytest -q -p no:cacheprovider tests/test_ambar.py tests/test_mcp.py; }
-testler() { cd backend && .venv/bin/pytest -q --ignore=tests/test_asistan.py --ignore=tests/test_api.py --ignore=tests/test_ambar.py --ignore=tests/test_mcp.py; }
+ambar() { cd backend && TEST_KULLANICI=ucus_test3 .venv/bin/pytest -q -p no:cacheprovider tests/test_ambar.py tests/test_mcp.py tests/test_giris.py tests/test_bildirim.py; }
+testler() { cd backend && .venv/bin/pytest -q --ignore=tests/test_asistan.py --ignore=tests/test_api.py --ignore=tests/test_ambar.py --ignore=tests/test_mcp.py --ignore=tests/test_giris.py --ignore=tests/test_bildirim.py; }
 arayuz() { cd frontend && npm run -s lint && npm run -s build -- --logLevel warn; }
 gizli() {
   if git ls-files -co --exclude-standard -z | xargs -0 grep -IlE 'AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----'; then

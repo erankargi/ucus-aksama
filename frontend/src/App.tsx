@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { type AksamaOzeti, api, DURUM, gunAdi, NEDEN, type Neden, type Plan, saat, type Tur, type Ucus } from './api'
+import { type AksamaOzeti, api, DURUM, gunAdi, type Kisi, NEDEN, type Neden, type Plan, ROL, saat, type Tur, type Ucus } from './api'
+import { Giris } from './Giris'
 import { PlanEkrani } from './Plan'
 
 type Secim = { tur: 'plan' | 'ucus'; no: number } | null
@@ -10,15 +11,31 @@ function adresten(): Secim {
 }
 
 export function App() {
+  const [kisi, setKisi] = useState<Kisi | null>()  // undefined: henüz bilinmiyor
+  useEffect(() => {
+    const bitti = () => setKisi(null)
+    addEventListener('oturum-bitti', bitti)
+    api<Kisi>('/ben').then(setKisi, () => setKisi(null))
+    return () => removeEventListener('oturum-bitti', bitti)
+  }, [])
+  if (kisi === undefined) return null
+  if (!kisi) return <Giris girdi={setKisi} />
+  return <Uygulama key={kisi.kullanici_id} kisi={kisi} cikti={() => setKisi(null)} />
+}
+
+function Uygulama({ kisi, cikti }: { kisi: Kisi; cikti: () => void }) {
   const [gunler, setGunler] = useState<string[]>([])
   const [gun, setGun] = useState('')
   const [sehir, setSehir] = useState<Record<string, string>>({})
   const [ucuslar, setUcuslar] = useState<Ucus[]>([])
   const [planlar, setPlanlar] = useState<AksamaOzeti[]>([])
-  const [sekme, setSekme] = useState<'ucuslar' | 'planlar'>('ucuslar')
+  const [sekme, setSekme] = useState<'ucuslar' | 'planlar'>(kisi.rol === 'operator' ? 'ucuslar' : 'planlar')
   const [ara, setAra] = useState('')
   const [secim, setSecim] = useState<Secim>(adresten)
   const [hata, setHata] = useState('')
+
+  // Oturum sunucuda kapanmadıysa giriş ekranı gösterilmez; yoksa sonraki kişi sayfayı yenileyip bu hesaba girerdi
+  const cik = () => api('/cikis', {}).then(cikti, (h: Error) => setHata(`Çıkılamadı. ${h.message}`))
 
   useEffect(() => {
     const dinle = () => setSecim(adresten())
@@ -47,6 +64,10 @@ export function App() {
       .catch((h: Error) => setHata(h.message))
   }, [gun])
   useEffect(yenile, [yenile])
+  useEffect(() => {  // başkasının hazırladığı ya da onayladığı plan da görünsün
+    const z = setInterval(yenile, 10_000)
+    return () => clearInterval(z)
+  }, [yenile])
 
   const ad = (kod: string) => sehir[kod] ?? kod
   const aranan = ara.trim().toLocaleLowerCase('tr')
@@ -61,13 +82,21 @@ export function App() {
         <header>
           <h1>Uçuş aksama sistemi</h1>
           <p>Hayalî bir havayolu, uydurma yolcular</p>
+          <p className="kisi">
+            <span>
+              {kisi.ad} · {ROL[kisi.rol]}
+            </span>
+            <button className="baglanti" onClick={() => void cik()}>
+              Çık
+            </button>
+          </p>
         </header>
         <div className="sekmeler" role="tablist">
           <button role="tab" aria-selected={sekme === 'ucuslar'} onClick={() => setSekme('ucuslar')}>
             Uçuşlar
           </button>
           <button role="tab" aria-selected={sekme === 'planlar'} onClick={() => setSekme('planlar')}>
-            Planlar{bekleyen > 0 && <span className="sayi">{bekleyen}</span>}
+            Planlar{bekleyen > 0 && <span className="sayi" title="Onay bekleyen plan">{bekleyen}</span>}
           </button>
         </div>
         <div className="suzgec">
@@ -125,13 +154,22 @@ export function App() {
           </a>
         )}
         {secim?.tur === 'plan' ? (
-          <PlanEkrani key={secim.no} no={secim.no} ad={ad} degisti={yenile} />
-        ) : seciliUcus ? (
+          <PlanEkrani key={secim.no} no={secim.no} ad={ad} rol={kisi.rol} degisti={yenile} />
+        ) : seciliUcus && kisi.rol === 'operator' ? (
           <AksamaFormu key={seciliUcus.ucus_id} ucus={seciliUcus} ad={ad} bitti={yenile} />
         ) : (
           <div className="karsilama">
-            <h2>Aksayan uçuşu seç</h2>
-            <p>Gecikmeyi ya da iptali gir. Sistem etkilenen yolculara yer arar, haklarını hesaplar ve sana bir plan gösterir. Sen onaylamadan hiçbir yolcunun koltuğu değişmez.</p>
+            {kisi.rol === 'operator' ? (
+              <>
+                <h2>Aksayan uçuşu seç</h2>
+                <p>Gecikmeyi ya da iptali gir. Sistem etkilenen yolculara yer arar, haklarını hesaplar ve bir plan hazırlar. Amir onaylamadan hiçbir yolcunun koltuğu değişmez.</p>
+              </>
+            ) : (
+              <>
+                <h2>Planlar sekmesinden bir plan aç</h2>
+                <p>{kisi.rol === 'amir' ? 'Operatörün hazırladığı planları inceler, onaylar ya da reddedersin.' : 'Planları yalnızca görüntüleyebilirsin.'} Gecikme ve iptali operatör girer.</p>
+              </>
+            )}
           </div>
         )}
       </main>

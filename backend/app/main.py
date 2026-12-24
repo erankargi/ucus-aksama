@@ -1,5 +1,6 @@
 """Uçuş aksama sistemi API'si. Hesabı ve kaydı PL/SQL, akışı LangGraph yapar; bu katman yalnızca taşır."""
 
+from collections import Counter
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -7,14 +8,14 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 import oracledb
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from app import ajanlar
+from app import ajanlar, bildirim, giris
 from app.akis import AJANLAR, Akis
-from app.plan import KararHatasi, cevir, plan_oku, secenekleri_oku
+from app.plan import KararHatasi, cevir, izleri_oku, plan_oku, secenekleri_oku
 from app.veritabani import havuz_ac, islem, satirlar, utc
 
 SITE = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -28,13 +29,19 @@ async def yasam(uygulama: FastAPI) -> AsyncIterator[None]:
     with islem(havuz) as b:
         taslaklar = satirlar(b, "SELECT aksama_id FROM aksama WHERE durum = 'taslak'")
     akis.yarim_kalanlari_surdur([t["aksama_id"] for t in taslaklar])
+    bildirimci = bildirim.Bildirimci(havuz, getattr(uygulama.state, "gonder", bildirim.dene))
+    akis.onaylandi = bildirimci.uyandir
+    uygulama.state.bildirimci = bildirimci
+    bildirimci.basla()
     yield
     akis.kapat()
+    bildirimci.kapat()
     havuz.close(force=True)
 
 
 app = FastAPI(title="Uçuş aksama sistemi", lifespan=yasam)
-api = APIRouter(prefix="/api")
+acik = APIRouter(prefix="/api")  # giriş istemeyenler: yalnızca sağlık ve giriş
+api = APIRouter(prefix="/api", dependencies=[Depends(giris.oturumdaki)])
 
 
 # scope="function": kayıt, cevap gönderilmeden önce tamamlanır
@@ -50,7 +57,9 @@ def akis_ver(istek: Request) -> Akis:
 
 Baglanti = Annotated[oracledb.Connection, Depends(baglanti, scope="function")]
 Akisi = Annotated[Akis, Depends(akis_ver)]
-Kisi = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80)]
+Kisi = Annotated[dict[str, Any], Depends(giris.oturumdaki)]
+Operator = Annotated[dict[str, Any], Depends(giris.rol("operator"))]
+Amir = Annotated[dict[str, Any], Depends(giris.rol("amir"))]
 
 
 @app.exception_handler(oracledb.DatabaseError)
@@ -80,12 +89,17 @@ class YeniAksama(BaseModel):
 
 
 class Karar(BaseModel):
-    karar_veren: Kisi
+    surum: int  # ekranda görülen plan; bu arada değiştiyse karar geçmez
 
 
 class YeniYol(BaseModel):
     u1: int
     u2: int | None = None
+
+
+class GirisBilgisi(BaseModel):
+    kullanici_adi: str = Field(max_length=40)
+    sifre: str = Field(max_length=200)
 
 
 UCUS = """
@@ -96,10 +110,36 @@ FROM ucus u JOIN (SELECT ucus_id, COUNT(*) koltuk, COUNT(rezervasyon_id) dolu
 """
 
 
-@api.get("/saglik")
+@acik.get("/saglik")
 def saglik(b: Baglanti) -> dict[str, str]:
     satirlar(b, "SELECT 1 FROM dual")
     return {"durum": "calisiyor"}
+
+
+@acik.post("/giris")
+def gir(g: GirisBilgisi, istek: Request, cevap: Response) -> Any:
+    with islem(istek.app.state.havuz) as b:
+        s = giris.gir(b, g.kullanici_adi, g.sifre)
+    if s.kullanici is None:
+        return JSONResponse({"detail": s.mesaj}, status_code=s.kod)
+    # HttpOnly: sayfadaki kod anahtarı okuyamaz. SameSite=Strict: başka siteden gelen istek onu taşımaz
+    cevap.set_cookie(
+        giris.CEREZ, s.anahtar, max_age=int(giris.SURE.total_seconds()), path="/api", httponly=True,
+        samesite="strict", secure=istek.url.scheme == "https",
+    )  # fmt: skip
+    return s.kullanici
+
+
+@api.get("/ben")
+def ben(kisi: Kisi) -> dict[str, Any]:
+    return kisi
+
+
+@api.post("/cikis", status_code=204)
+def cik(istek: Request, cevap: Response) -> None:
+    with islem(istek.app.state.havuz) as b:
+        giris.cik(b, istek.cookies[giris.CEREZ])
+    cevap.delete_cookie(giris.CEREZ, path="/api")
 
 
 @api.get("/ucuslar")
@@ -127,15 +167,15 @@ def havalimanlari(b: Baglanti) -> dict[str, str]:
 
 
 @api.post("/aksamalar", status_code=201)
-def aksama_ekle(y: YeniAksama, istek: Request, akis: Akisi) -> dict[str, Any]:
+def aksama_ekle(y: YeniAksama, istek: Request, akis: Akisi, kisi: Operator) -> dict[str, Any]:
     with islem(istek.app.state.havuz) as b, b.cursor() as c:
         kimlik = int(c.callfunc(
             "aksama_pkg.planla", oracledb.NUMBER,
-            [y.ucus_id, y.tur, y.gecikme_dk, y.neden, utc(y.bildirim_zamani or datetime.now(UTC))],
+            [y.ucus_id, y.tur, y.gecikme_dk, y.neden, utc(y.bildirim_zamani or datetime.now(UTC)),
+             kisi["kullanici_id"]],
         ))  # fmt: skip
     akis.baslat(kimlik)  # plan hazır ve kayıtlı; ajanlar arkada çalışır
-    with islem(istek.app.state.havuz) as b:
-        return ayrintili(b, akis, kimlik)
+    return ayrintili(istek, akis, kimlik)
 
 
 @api.get("/aksamalar")
@@ -149,8 +189,8 @@ def aksamalar(b: Baglanti) -> list[dict[str, Any]]:
 
 
 @api.get("/aksamalar/{aksama_id}")
-def aksama_oku(aksama_id: int, b: Baglanti, akis: Akisi) -> dict[str, Any]:
-    return ayrintili(b, akis, aksama_id)
+def aksama_oku(aksama_id: int, istek: Request, akis: Akisi) -> dict[str, Any]:
+    return ayrintili(istek, akis, aksama_id)
 
 
 @api.get("/aksamalar/{aksama_id}/yolcular/{yolcu}/secenekler")
@@ -162,41 +202,69 @@ def karar_ver(istek: Request, akis: Akis, aksama_id: int, karar: dict[str, Any])
     with islem(istek.app.state.havuz) as b:
         plan_oku(b, aksama_id)  # plan yoksa 404
     akis.karar(aksama_id, karar)
-    with islem(istek.app.state.havuz) as b:
-        return ayrintili(b, akis, aksama_id)
+    return ayrintili(istek, akis, aksama_id)
 
 
 @api.post("/aksamalar/{aksama_id}/onay")
-def onayla(aksama_id: int, y: Karar, istek: Request, akis: Akisi) -> dict[str, Any]:
-    return karar_ver(istek, akis, aksama_id, {"tur": "onay", "kim": y.karar_veren})
+def onayla(aksama_id: int, y: Karar, istek: Request, akis: Akisi, kisi: Amir) -> dict[str, Any]:
+    return karar_ver(istek, akis, aksama_id, {"tur": "onay", "kim": kisi["kullanici_id"], "surum": y.surum})
 
 
 @api.post("/aksamalar/{aksama_id}/red")
-def reddet(aksama_id: int, y: Karar, istek: Request, akis: Akisi) -> dict[str, Any]:
-    return karar_ver(istek, akis, aksama_id, {"tur": "red", "kim": y.karar_veren})
+def reddet(aksama_id: int, y: Karar, istek: Request, akis: Akisi, kisi: Amir) -> dict[str, Any]:
+    return karar_ver(istek, akis, aksama_id, {"tur": "red", "kim": kisi["kullanici_id"], "surum": y.surum})
 
 
 @api.post("/aksamalar/{aksama_id}/yolcular/{yolcu}")
-def yolcu_degistir(aksama_id: int, yolcu: int, y: YeniYol, istek: Request, akis: Akisi) -> dict[str, Any]:
-    return karar_ver(istek, akis, aksama_id, {"tur": "degistir", "yolcu": yolcu, "u1": y.u1, "u2": y.u2})
+def yolcu_degistir(
+    aksama_id: int, yolcu: int, y: YeniYol, istek: Request, akis: Akisi, kisi: Operator
+) -> dict[str, Any]:
+    return karar_ver(
+        istek,
+        akis,
+        aksama_id,
+        {"tur": "degistir", "yolcu": yolcu, "u1": y.u1, "u2": y.u2, "kim": kisi["kullanici_id"]},
+    )
 
 
 @api.post("/aksamalar/{aksama_id}/asistan")
-def asistana_yeniden_sor(aksama_id: int, istek: Request, akis: Akisi) -> dict[str, Any]:
+def asistana_yeniden_sor(aksama_id: int, istek: Request, akis: Akisi, _: Operator) -> dict[str, Any]:
     return karar_ver(istek, akis, aksama_id, {"tur": "yenile"})
 
 
-def ayrintili(b: oracledb.Connection, akis: Akis, aksama_id: int) -> dict[str, Any]:
+@api.post("/aksamalar/{aksama_id}/bildirimler")
+def bildirimleri_yeniden_dene(
+    aksama_id: int, istek: Request, akis: Akisi, _: Annotated[Any, Depends(giris.rol("operator", "amir"))]
+) -> dict[str, Any]:
+    """Gönderilemeyen mesajları yeniden kuyruğa alır."""
+    with islem(istek.app.state.havuz) as b:
+        bildirim.yeniden_dene(b, aksama_id)
+    istek.app.state.bildirimci.uyandir()
+    return ayrintili(istek, akis, aksama_id)
+
+
+def ayrintili(istek: Request, akis: Akis, aksama_id: int) -> dict[str, Any]:
     """Plan ve ajanların yazdıkları birlikte."""
-    p = plan_oku(b, aksama_id)
+    # Akış kaydı da havuzdan bağlantı alır. Bir bağlantı tutarken ikincisi istenmez: on istek aynı anda
+    # gelince hepsi birbirini beklerdi
     calisiyor = akis.calisiyor(aksama_id)
     cikti = akis.ciktilar(aksama_id)
+    ajan_durumlari = akis.ajan_durumlari(aksama_id, cikti)
+    with islem(istek.app.state.havuz) as b:
+        p = plan_oku(b, aksama_id)
+        p["bildirim"] = bildirim.ozet(b, aksama_id)
+        gidenler = bildirim.durumlar(b, aksama_id) if p["bildirim"] else {}
+        p["izler"] = izleri_oku(b, aksama_id)
 
     def cevaplar(ad: str) -> dict[str, dict[str, Any]]:
         sonuc: dict[str, dict[str, Any]] = (cikti.get(ad) or {}).get("cevaplar", {})
         return sonuc
 
+    if not p["metin_uygun"]:
+        next(a for a in ajan_durumlari if a["ad"] == "haklar").update(durum="atlandi", sure_ms=None)
     haklar, mesajlar, yerler = (cevaplar(ad) for ad in ("haklar", "mesaj", "yerlestirme"))
+    # Düzeltme turundan sonra da geçemeyenler; akış sürerken henüz belli değil
+    elenen: dict[str, dict[str, str]] = {} if calisiyor else cikti.get("hatalar") or {}
     gruplar = []
     for g, uyeler in ajanlar.grupla(p["yolcular"], ajanlar.hak_grubu).items():
         cevap = haklar.get(g)
@@ -210,6 +278,8 @@ def ayrintili(b: oracledb.Connection, akis: Akis, aksama_id: int) -> dict[str, A
             **{a: ilk[a] for a in ("tazminat_avro", "tazminat_madde", "hizmet_madde", "iade", "incelenmeli")},
             "yeri_degisen": ilk["durum"] is not None,
             "gec_varis_dk": [min(gec), max(gec)] if gec else None,
+            "nedenler": list(dict.fromkeys(y["tazminat_nedeni"] for y in uyeler)),
+            "elendi": g in elenen.get("haklar", {}),
             "asistan": cevap and {
                 "maddeler": cevap["maddeler"], "gerekce": cevap["gerekce"],
                 "uyusuyor": ajanlar.kodla_uyusuyor(cevap, ilk),
@@ -218,13 +288,24 @@ def ayrintili(b: oracledb.Connection, akis: Akis, aksama_id: int) -> dict[str, A
     for y in p["yolcular"]:
         grup = ajanlar.mesaj_grubu(y)
         m = mesajlar.get(grup)
-        y["mesaj"] = None
-        if m and ajanlar.mesaj_denetle(m["metin"], grup) is None:
-            y["mesaj"] = ajanlar.mesaj_doldur(m["metin"], p, y)
-        o = yerler.get(str(y["rezervasyon_id"]))
+        giden = gidenler.get(y["rezervasyon_id"])
+        y["bildirim"] = giden and {a: giden[a] for a in ("durum", "deneme", "hata")}
+        if giden:  # yolcuya ne gittiyse o görünür
+            y["mesaj"], y["hazir_metin"] = giden["metin"], giden["hazir_metin"]
+        elif calisiyor and not m:
+            y["mesaj"], y["hazir_metin"] = None, False
+        else:
+            y["mesaj"], y["hazir_metin"] = bildirim.yazilacak(p, y, m)
+        y["mesaj_elendi"] = grup in elenen.get("mesaj", {})
+        no = str(y["rezervasyon_id"])
+        y["elendi"] = no in elenen.get("yerlestirme", {})
+        simdi = [y["yeni_ucuslar"], y["yeni_kalkis"] and y["yeni_kalkis"].isoformat()]
+        kod = (cikti.get("kod") or {}).get(no)
+        # Uçuş sonradan değiştiyse kodun söylediği eskimiştir
+        y["kod"] = {a: kod[a] for a in ("secilen", "metin")} if kod and kod["icin"] == simdi else None
+        o = yerler.get(no)
         y["asistan"], y["calisan_secti"] = None, False
         if o and ajanlar.yer_denetle(o) is None:
-            simdi = [y["yeni_ucuslar"], y["yeni_kalkis"] and y["yeni_kalkis"].isoformat()]
             s = o["secilen"]
             if simdi == o["icin"] or (s and simdi == [s["ucuslar"], s["kalkis"]]):
                 y["asistan"] = {"gerekce": o["gerekce"], "secilen": s}
@@ -234,6 +315,15 @@ def ayrintili(b: oracledb.Connection, akis: Akis, aksama_id: int) -> dict[str, A
     p["asistan"] = {
         "calisiyor": calisiyor,
         "notlar": sorted({n for ad in AJANLAR if (n := (cikti.get(ad) or {}).get("not"))}),
+        "ajanlar": ajan_durumlari,
+        "duzeltilen": 0
+        if calisiyor
+        else sum(g in cevaplar(ad) for ad, gs in (cikti.get("ilk_hatalar") or {}).items() for g in gs),
+        "elenen": [
+            {"ajan": ad, "neden": n, "adet": adet}
+            for ad, hs in elenen.items()
+            for n, adet in Counter(hs.values()).items()
+        ],
     }
     return p
 
@@ -250,6 +340,7 @@ def mevzuat(madde: str, b: Baglanti) -> dict[str, str]:
     return bulunan[0]
 
 
+app.include_router(acik)
 app.include_router(api)
 if SITE.is_dir():
     app.mount("/", StaticFiles(directory=SITE, html=True))

@@ -3,19 +3,22 @@ CREATE OR REPLACE PACKAGE aksama_pkg AS
   UFUK_GUN         CONSTANT PLS_INTEGER := 3;     -- yeni uçuş en çok bu kadar gün sonrasında aranır
 
   FUNCTION mesafe_km(p_a CHAR, p_b CHAR) RETURN NUMBER;
-  FUNCTION tazminat_tutari(p_nereden CHAR, p_nereye CHAR) RETURN NUMBER;
+  -- p_kural boşsa en yeni kural
+  FUNCTION tazminat_tutari(p_nereden CHAR, p_nereye CHAR, p_kural NUMBER DEFAULT NULL) RETURN NUMBER;
   FUNCTION koltuk_ayir(p_ucus NUMBER, p_rezervasyon NUMBER) RETURN NUMBER;
 
   -- Aksamayı kaydeder ve plan önerir. Hiçbir yolcunun koltuğunu değiştirmez.
-  FUNCTION planla(p_ucus NUMBER, p_tur VARCHAR2, p_gecikme_dk NUMBER, p_neden VARCHAR2, p_bildirim DATE)
-    RETURN NUMBER;
+  -- p_kullanici boşsa planı bir kişi değil sistem yapıyordur: deneme hesabı ya da ölçüm.
+  FUNCTION planla(p_ucus NUMBER, p_tur VARCHAR2, p_gecikme_dk NUMBER, p_neden VARCHAR2, p_bildirim DATE,
+                  p_kullanici NUMBER DEFAULT NULL) RETURN NUMBER;
   -- Bir yolcunun binebileceği yollar, en erken varan önce
   FUNCTION secenekler(p_aksama NUMBER, p_rez NUMBER, p_adet NUMBER) RETURN SYS_REFCURSOR;
   -- Taslak planda bir yolcunun yeni uçuşunu değiştirir. p_u2 tek uçuşluk yolda NULL.
-  PROCEDURE yolcu_degistir(p_aksama NUMBER, p_rez NUMBER, p_u1 NUMBER, p_u2 NUMBER);
-  -- Planın tamamını uygular ya da hata verir. COMMIT çağırana aittir.
-  PROCEDURE onayla(p_aksama NUMBER, p_kim VARCHAR2);
-  PROCEDURE reddet(p_aksama NUMBER, p_kim VARCHAR2);
+  PROCEDURE yolcu_degistir(p_aksama NUMBER, p_rez NUMBER, p_u1 NUMBER, p_u2 NUMBER, p_kullanici NUMBER);
+  -- Planın tamamını uygular ya da hata verir. COMMIT çağırana aittir. Planı hazırlayan ya da değiştiren onaylayamaz.
+  -- p_surum: kişinin ekranda gördüğü son iz_id. Plan o zamandan beri değiştiyse karar geçmez; boşsa bakılmaz.
+  PROCEDURE onayla(p_aksama NUMBER, p_kullanici NUMBER, p_surum NUMBER DEFAULT NULL);
+  PROCEDURE reddet(p_aksama NUMBER, p_kullanici NUMBER, p_surum NUMBER DEFAULT NULL);
 END;
 /
 CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
@@ -23,6 +26,35 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
   FUNCTION dk(p_fark NUMBER) RETURN NUMBER IS
   BEGIN
     RETURN ROUND(p_fark * 1440);
+  END;
+
+  -- Kişinin adını döner; rolü uymuyorsa ya da hesabı kapalıysa durdurur
+  FUNCTION yetkili(p_kullanici NUMBER, p_rol VARCHAR2) RETURN VARCHAR2 IS
+    v_ad kullanici.ad%TYPE;
+  BEGIN
+    SELECT ad INTO v_ad FROM kullanici WHERE kullanici_id = p_kullanici AND rol = p_rol AND aktif;
+    RETURN v_ad;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN RAISE_APPLICATION_ERROR(-20030, 'Bu işlem için yetkin yok.');
+  END;
+
+  FUNCTION kural(p_no NUMBER) RETURN kural_surumu%ROWTYPE IS
+    k kural_surumu%ROWTYPE;
+  BEGIN
+    SELECT * INTO k FROM kural_surumu WHERE p_no IS NULL OR kural_no = p_no
+    ORDER BY baslangic DESC FETCH FIRST 1 ROW ONLY;
+    RETURN k;
+  END;
+
+  -- Uçuş günü yürürlükte olan kural
+  FUNCTION gunun_kurali(p_kalkis DATE) RETURN NUMBER IS
+    v_no NUMBER;
+  BEGIN
+    SELECT kural_no INTO v_no FROM kural_surumu WHERE baslangic <= p_kalkis + 3/24
+    ORDER BY baslangic DESC FETCH FIRST 1 ROW ONLY;
+    RETURN v_no;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN RAISE_APPLICATION_ERROR(-20003, 'Bu tarihte yürürlükte bir kural yok.');
   END;
 
   -- Yönetmelik madde 4: büyük çember, yarıçap 3962,6 mil
@@ -46,14 +78,15 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
   END;
 
   -- Madde 8/1
-  FUNCTION tazminat_tutari(p_nereden CHAR, p_nereye CHAR) RETURN NUMBER IS
+  FUNCTION tazminat_tutari(p_nereden CHAR, p_nereye CHAR, p_kural NUMBER DEFAULT NULL) RETURN NUMBER IS
     km NUMBER;
+    k kural_surumu%ROWTYPE := kural(p_kural);
   BEGIN
     IF ic_hat(p_nereden, p_nereye) THEN
-      RETURN 100;
+      RETURN k.ic_hat_avro;
     END IF;
     km := mesafe_km(p_nereden, p_nereye);
-    RETURN CASE WHEN km <= 1500 THEN 250 WHEN km <= 3500 THEN 400 ELSE 600 END;
+    RETURN CASE WHEN km <= 1500 THEN k.kisa_avro WHEN km <= 3500 THEN k.orta_avro ELSE k.uzun_avro END;
   END;
 
   -- Madde 7/1 ve 8/3'teki 2, 3, 4 saatlik sınırlar
@@ -74,16 +107,24 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
       WHERE ucus_id = p_ucus AND rezervasyon_id IS NULL
       FOR UPDATE SKIP LOCKED;
     v_koltuk ucus_koltuk.koltuk_no%TYPE;
+    v_bos NUMBER;
   BEGIN
-    OPEN bos;
-    FETCH bos INTO v_koltuk;
-    IF bos%NOTFOUND THEN
+    -- SKIP LOCKED, veri bloğunda yeni işleme yer kalmayınca kilitsiz satırı da atlıyor. Bu yüzden boş koltuk
+    -- görünürken "dolu" denmez; en çok 2 saniye, 20 milisaniye arayla yeniden denenir.
+    FOR deneme IN 1 .. 100 LOOP
+      OPEN bos;
+      FETCH bos INTO v_koltuk;
+      IF bos%FOUND THEN
+        UPDATE ucus_koltuk SET rezervasyon_id = p_rezervasyon WHERE CURRENT OF bos;
+        CLOSE bos;
+        RETURN v_koltuk;
+      END IF;
       CLOSE bos;
-      RETURN NULL;
-    END IF;
-    UPDATE ucus_koltuk SET rezervasyon_id = p_rezervasyon WHERE CURRENT OF bos;
-    CLOSE bos;
-    RETURN v_koltuk;
+      SELECT COUNT(*) INTO v_bos FROM ucus_koltuk WHERE ucus_id = p_ucus AND rezervasyon_id IS NULL;
+      EXIT WHEN v_bos = 0;
+      DBMS_SESSION.SLEEP(0.02);
+    END LOOP;
+    RETURN NULL;
   END;
 
   -- Bir yolcunun haklarını yazar. p_kacan: uçağı zamanında kalkan ama yetişemeyen aktarmalı yolcu.
@@ -94,6 +135,7 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     u ucus%ROWTYPE;
     f ucus%ROWTYPE;
     h hak%ROWTYPE;
+    k kural_surumu%ROWTYPE := kural(p_a.kural_no);
     v_havayolu BOOLEAN := p_a.neden IN ('teknik', 'operasyonel');
     v_gun NUMBER;
     v_bekleme NUMBER;
@@ -124,17 +166,22 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
       ELSIF v_gun < 7 AND p_yeni_kalkis >= u.kalkis - 1/24 AND h.gec_varis_dk <= 120 THEN
         h.tazminat_madde := '6/2-3';
       ELSE
-        h.tazminat_avro := tazminat_tutari(r.nereden, r.nereye);
+        h.tazminat_avro := tazminat_tutari(r.nereden, r.nereye, p_a.kural_no);
         h.tazminat_madde := '6/2, 8/1';
       END IF;
       v_ikram_siniri := 120;
     ELSE
       h.hizmet_madde := '7/1, 10/1';
-      IF v_havayolu AND p_yeni_varis IS NULL THEN
+      -- Tazminat doğmuyorsa da nedeni 7/3'teki koşullar; 10 Aralık 2024'ten önce bu fıkra yoktu
+      h.tazminat_madde := CASE WHEN k.gecikme_siniri_dk IS NOT NULL THEN '7/3' END;
+      IF k.gecikme_siniri_dk IS NULL THEN
+        NULL;
+      ELSIF v_havayolu AND p_yeni_varis IS NULL THEN
         h.tazminat_avro := NULL;  -- ne kadar geç varacağı belli değil
+        h.iade := TRUE;  -- ama üç günde yer yok: sınırı aşacağı kesin (7/3, 9/1)
         h.incelenmeli := TRUE;
-      ELSIF v_havayolu AND h.gec_varis_dk >= 180 THEN
-        h.tazminat_avro := tazminat_tutari(r.nereden, r.nereye);
+      ELSIF v_havayolu AND h.gec_varis_dk >= k.gecikme_siniri_dk THEN
+        h.tazminat_avro := tazminat_tutari(r.nereden, r.nereye, p_a.kural_no);
         h.tazminat_madde := '7/3, 8/1';
         h.iade := TRUE;
       END IF;
@@ -151,13 +198,15 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     IF h.tazminat_avro > 0 AND p_yeni_ucus AND h.gec_varis_dk <= sinir_dk(r.nereden, r.nereye) THEN
       h.indirimli_avro := h.tazminat_avro / 2;
     END IF;
-    IF v_bekleme >= v_ikram_siniri THEN
+    IF p_yeni_ucus AND p_yeni_varis IS NULL THEN
+      h.ikram := 'içecek, yemek, ara yemek';  -- üç gün içinde yer yok, yolcu en az bir gece bekleyecek
+    ELSIF v_bekleme >= v_ikram_siniri THEN
       h.ikram := CASE WHEN v_bekleme < 180 THEN 'içecek'
                       WHEN v_bekleme < 300 THEN 'içecek, yemek'
                       ELSE 'içecek, yemek, ara yemek' END;
     END IF;
     -- Gün değişimi Türkiye saatine (UTC+3) göre
-    h.konaklama := NVL(TRUNC(p_yeni_kalkis + 3/24) > TRUNC(u.kalkis + 3/24), FALSE);
+    h.konaklama := NVL(TRUNC(p_yeni_kalkis + 3/24) > TRUNC(u.kalkis + 3/24), p_yeni_ucus);  -- yer yoksa da gece kalır
     IF p_a.tur = 'gecikme' THEN
       h.konaklama := h.konaklama OR TRUNC(f.tahmini_kalkis + 3/24) > TRUNC(f.kalkis + 3/24);
     END IF;
@@ -175,6 +224,21 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
 
     DELETE FROM hak WHERE aksama_id = h.aksama_id AND rezervasyon_id = h.rezervasyon_id;
     INSERT INTO hak VALUES h;
+  END;
+
+  -- Planın o anki özeti ve dayandığı maddelerle birlikte denetim izine yazar
+  PROCEDURE iz_yaz(p_aksama NUMBER, p_olay VARCHAR2, p_kullanici NUMBER, p_kim VARCHAR2) IS
+    v_yeri_bulunan NUMBER; v_yersiz NUMBER; v_avro NUMBER; v_madde VARCHAR2(200);
+  BEGIN
+    SELECT COUNT(CASE WHEN durum <> 'koltuk_yok' THEN 1 END), COUNT(CASE WHEN durum = 'koltuk_yok' THEN 1 END)
+    INTO v_yeri_bulunan, v_yersiz FROM yerlestirme WHERE aksama_id = p_aksama;
+    SELECT NVL(SUM(tazminat_avro), 0) INTO v_avro FROM hak WHERE aksama_id = p_aksama;
+    SELECT LISTAGG(m, '; ') WITHIN GROUP (ORDER BY m) INTO v_madde FROM (
+      SELECT tazminat_madde m FROM hak WHERE aksama_id = p_aksama AND tazminat_madde IS NOT NULL
+      UNION SELECT hizmet_madde FROM hak WHERE aksama_id = p_aksama);
+    INSERT INTO denetim_izi (aksama_id, olay, kullanici_id, kim, ayrinti)
+    VALUES (p_aksama, p_olay, p_kullanici, p_kim, v_yeri_bulunan || ' yolcuya yeni uçuş, ' || v_yersiz || ' yolcuya yer yok, '
+            || v_avro || ' avro tazminat' || CASE WHEN v_madde IS NOT NULL THEN '. Maddeler: ' || v_madde END);
   END;
 
   -- Uçuşlardaki boş yer. Taslak plan verilirse, planın öteki yolculara ayırdığı yerler düşülür.
@@ -247,13 +311,18 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     hak_yaz(p_a, p_rez, p_bozulan, p_a.tur = 'gecikme', TRUE, v_kalkis, v_varis);
   END;
 
-  FUNCTION planla(p_ucus NUMBER, p_tur VARCHAR2, p_gecikme_dk NUMBER, p_neden VARCHAR2, p_bildirim DATE)
-    RETURN NUMBER IS
+  FUNCTION planla(p_ucus NUMBER, p_tur VARCHAR2, p_gecikme_dk NUMBER, p_neden VARCHAR2, p_bildirim DATE,
+                  p_kullanici NUMBER DEFAULT NULL) RETURN NUMBER IS
+    v_kim kullanici.ad%TYPE;
+    v_kural NUMBER;
     a aksama%ROWTYPE;
     u ucus%ROWTYPE;
     v_bildirim DATE := p_bildirim;
     v_kalan NUMBER;
   BEGIN
+    IF p_kullanici IS NOT NULL THEN
+      v_kim := yetkili(p_kullanici, 'operator');
+    END IF;
     BEGIN
       SELECT * INTO u FROM ucus WHERE ucus_id = p_ucus FOR UPDATE;
     EXCEPTION
@@ -276,9 +345,14 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
       UPDATE ucus SET gecikme_dk = p_gecikme_dk WHERE ucus_id = p_ucus;
     END IF;
     SELECT * INTO u FROM ucus WHERE ucus_id = p_ucus;
+    FOR e IN (SELECT aksama_id FROM aksama WHERE ucus_id = p_ucus AND durum = 'taslak') LOOP
+      iz_yaz(e.aksama_id, 'eskidi', p_kullanici, v_kim);
+    END LOOP;
     UPDATE aksama SET durum = 'eskidi' WHERE ucus_id = p_ucus AND durum = 'taslak';
-    INSERT INTO aksama (ucus_id, tur, gecikme_dk, neden, bildirim_zamani)
-    VALUES (p_ucus, p_tur, CASE WHEN p_tur = 'gecikme' THEN p_gecikme_dk END, p_neden, v_bildirim)
+    v_kural := gunun_kurali(u.kalkis);
+    INSERT INTO aksama (ucus_id, tur, gecikme_dk, neden, bildirim_zamani, kural_no, hazirlayan_id)
+    VALUES (p_ucus, p_tur, CASE WHEN p_tur = 'gecikme' THEN p_gecikme_dk END, p_neden, v_bildirim,
+            v_kural, p_kullanici)
     RETURNING aksama_id INTO a.aksama_id;
     SELECT * INTO a FROM aksama WHERE aksama_id = a.aksama_id;
 
@@ -330,6 +404,7 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
         END LOOP;
       END IF;
     END IF;
+    iz_yaz(a.aksama_id, 'plan', p_kullanici, v_kim);
     RETURN a.aksama_id;
   END;
 
@@ -349,6 +424,16 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     WHEN NO_DATA_FOUND THEN RAISE_APPLICATION_ERROR(-20001, 'Plan bulunamadı.');
   END;
 
+  -- Taslak kilitliyken çağrılır
+  PROCEDURE surum_ayni(p_aksama NUMBER, p_surum NUMBER) IS
+    v_son NUMBER;
+  BEGIN
+    SELECT NVL(MAX(iz_id), 0) INTO v_son FROM denetim_izi WHERE aksama_id = p_aksama;
+    IF v_son <> p_surum THEN
+      RAISE_APPLICATION_ERROR(-20014, 'Plan sen bakarken değişti. Yeni hâlini inceleyip yeniden karar ver.');
+    END IF;
+  END;
+
   FUNCTION yolcunun_yollari(p_aksama NUMBER, p_rez NUMBER, p_adet NUMBER) RETURN SYS_REFCURSOR IS
     y yerlestirme%ROWTYPE; u ucus%ROWTYPE; r rezervasyon%ROWTYPE;
   BEGIN
@@ -366,11 +451,22 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     RETURN yolcunun_yollari(p_aksama, p_rez, p_adet);
   END;
 
-  PROCEDURE yolcu_degistir(p_aksama NUMBER, p_rez NUMBER, p_u1 NUMBER, p_u2 NUMBER) IS
+  PROCEDURE yolcu_degistir(p_aksama NUMBER, p_rez NUMBER, p_u1 NUMBER, p_u2 NUMBER, p_kullanici NUMBER) IS
+    v_kim kullanici.ad%TYPE := yetkili(p_kullanici, 'operator');
     a aksama%ROWTYPE := taslagi_kilitle(p_aksama);
     y yerlestirme%ROWTYPE;
     c SYS_REFCURSOR := yolcunun_yollari(p_aksama, p_rez, 100000);
     v_u1 NUMBER; v_u2 NUMBER; v_kalkis DATE; v_varis DATE;
+    v_eski VARCHAR2(40); v_yeni VARCHAR2(40);
+
+    FUNCTION yol_adi RETURN VARCHAR2 IS
+      v VARCHAR2(40);
+    BEGIN
+      SELECT LISTAGG(f.ucus_no, ' + ') WITHIN GROUP (ORDER BY yu.sira) INTO v
+      FROM yerlestirme_ucus yu JOIN ucus f ON f.ucus_id = yu.ucus_id
+      WHERE yu.aksama_id = p_aksama AND yu.rezervasyon_id = p_rez;
+      RETURN v;
+    END;
   BEGIN
     LOOP
       FETCH c INTO v_u1, v_u2, v_kalkis, v_varis;
@@ -381,12 +477,16 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
       RAISE_APPLICATION_ERROR(-20013, 'Seçilen uçuşta yer yok ya da aktarma süresi yetmiyor.');
     END IF;
     CLOSE c;
+    v_eski := yol_adi;
     DELETE FROM yerlestirme_ucus WHERE aksama_id = p_aksama AND rezervasyon_id = p_rez;
     SELECT * INTO y FROM yerlestirme WHERE aksama_id = p_aksama AND rezervasyon_id = p_rez;
     yolu_yaz(p_aksama, p_rez, y.bozulan_sira, p_u1, p_u2);
     UPDATE yerlestirme SET durum = 'oneri', yeni_kalkis = v_kalkis, yeni_varis = v_varis
     WHERE aksama_id = p_aksama AND rezervasyon_id = p_rez;
     hak_yaz(a, p_rez, y.bozulan_ucus_id, a.tur = 'gecikme', TRUE, v_kalkis, v_varis);
+    v_yeni := yol_adi;
+    INSERT INTO denetim_izi (aksama_id, olay, kullanici_id, kim, rezervasyon_id, eski_yol, yeni_yol)
+    VALUES (p_aksama, 'degisiklik', p_kullanici, v_kim, p_rez, v_eski, v_yeni);
   END;
 
   PROCEDURE karari_yaz(p_aksama NUMBER, p_durum VARCHAR2, p_kim VARCHAR2) IS
@@ -395,7 +495,8 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
     WHERE aksama_id = p_aksama;
   END;
 
-  PROCEDURE onayla(p_aksama NUMBER, p_kim VARCHAR2) IS
+  PROCEDURE onayla(p_aksama NUMBER, p_kullanici NUMBER, p_surum NUMBER DEFAULT NULL) IS
+    v_kim kullanici.ad%TYPE := yetkili(p_kullanici, 'amir');
     a aksama%ROWTYPE;
     v_kilitli SYS.ODCINUMBERLIST;
     v_onceki DATE;
@@ -408,6 +509,13 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
                       UNION ALL SELECT ucus_id FROM aksama WHERE aksama_id = p_aksama)
     ORDER BY ucus_id FOR UPDATE;
     a := taslagi_kilitle(p_aksama);
+    surum_ayni(p_aksama, p_surum);
+    -- Rolü sonradan değişen kişi de kendi işini onaylayamasın
+    SELECT COUNT(*) INTO v_var FROM denetim_izi
+    WHERE aksama_id = p_aksama AND olay IN ('plan', 'degisiklik') AND kullanici_id = p_kullanici;
+    IF v_var > 0 THEN
+      RAISE_APPLICATION_ERROR(-20031, 'Hazırladığın ya da değiştirdiğin planı sen onaylayamazsın.');
+    END IF;
     -- Kilit beklenirken bir yolcunun uçuşu değiştirildiyse onun yeni uçuşu kilitli değildir
     SELECT COUNT(*) INTO v_var FROM yerlestirme_ucus
     WHERE aksama_id = p_aksama AND ucus_id NOT IN (SELECT column_value FROM TABLE(v_kilitli));
@@ -453,13 +561,17 @@ CREATE OR REPLACE PACKAGE BODY aksama_pkg AS
       UPDATE yerlestirme SET durum = 'uygulandi'
       WHERE aksama_id = p_aksama AND rezervasyon_id = y.rezervasyon_id;
     END LOOP;
-    karari_yaz(p_aksama, 'onaylandi', p_kim);
+    karari_yaz(p_aksama, 'onaylandi', v_kim);
+    iz_yaz(p_aksama, 'onay', p_kullanici, v_kim);
   END;
 
-  PROCEDURE reddet(p_aksama NUMBER, p_kim VARCHAR2) IS
+  PROCEDURE reddet(p_aksama NUMBER, p_kullanici NUMBER, p_surum NUMBER DEFAULT NULL) IS
+    v_kim kullanici.ad%TYPE := yetkili(p_kullanici, 'amir');
     a aksama%ROWTYPE := taslagi_kilitle(p_aksama);
   BEGIN
-    karari_yaz(a.aksama_id, 'reddedildi', p_kim);
+    surum_ayni(p_aksama, p_surum);
+    karari_yaz(a.aksama_id, 'reddedildi', v_kim);
+    iz_yaz(a.aksama_id, 'red', p_kullanici, v_kim);
   END;
 END;
 /

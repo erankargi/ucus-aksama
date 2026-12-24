@@ -12,8 +12,8 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from app.gemini import AsistanHatasi
-from app.mevzuat import var_mi
-from app.plan import TURKIYE
+from app.mevzuat import ayir, var_mi
+from app.plan import TURKIYE, daha_uygun, oneri_mi, varis_gunu
 
 Satir = dict[str, Any]
 SURE_SINIRI = 120  # saniye, bir ajanın toplam süresi; dakikalık sınırda bekleme dahil
@@ -259,7 +259,9 @@ def haklar_ajani(
     cevap = calistir(model, istek, [ARA], isle, bitir)
     return {
         nolar[grup_no(g.get("grup"))]: {
-            "maddeler": (maddeler := [str(m) for m in g.get("maddeler") or []]),
+            "maddeler": (
+                maddeler := list(dict.fromkeys(p for m in g.get("maddeler") or [] for p in ayir(str(m))))
+            ),
             "uydurma": [m for m in maddeler if not var_mi(m, gorulen)],
             "gerekce": str(g.get("gerekce") or "").strip(),
             "uygun": bool(g.get("uygun")),
@@ -286,7 +288,11 @@ def hak_denetle(cevap: Satir, y: Satir) -> str | None:
     for t in re.findall(r"(\d+(?:[.,]\d+)?)\s*(?:€|avro|euro)", cevap["gerekce"], re.IGNORECASE):
         if float(t.replace(",", ".")) not in izinli:
             return f"Sistemin vermediği bir tutar yazdın: {t} avro."
-    if (y["tazminat_madde"] or "").startswith("7/3") and UC_SAATTEN_AZ.search(cevap["gerekce"]):
+    if (
+        y["tazminat_avro"]
+        and y["tazminat_madde"].startswith("7/3")
+        and UC_SAATTEN_AZ.search(cevap["gerekce"])
+    ):
         return f"Yolcu son varış yerine {sure(y['gec_varis_dk'])} geç varıyor; 3 saatin altında yazdın."
     return None
 
@@ -296,10 +302,8 @@ def kodla_uyusuyor(cevap: Satir, y: Satir) -> bool:
 
     Kod bent de veriyorsa (6/2-2) ajanın yazdığı bent aynı olmalı; bent yazmadıysa fıkra yeter.
     """
-    if not y["tazminat_madde"]:  # tazminatsız gecikme: hizmet kuralı ya da karşılanmayan tazminat koşulu
-        asil = {"7/1", "7/3"}
-    else:
-        asil = {y["tazminat_madde"].split(",")[0].strip()}
+    # 24 Aralık 2026'dan önceki planlarda tazminatsız gecikmenin maddesi boş kaydedilmişti
+    asil = {(y["tazminat_madde"] or "7/3").split(",")[0].strip()}
     fikralar = {a.partition("-")[0] for a in asil}
     yazilan = {m for m in cevap["maddeler"] if m.partition("-")[0] in fikralar}
     bentli = {m for m in yazilan if "-" in m}
@@ -318,10 +322,12 @@ varan uçuşu önerdi; senin işin bunun yolcuya uygun olup olmadığına bakmak
 - Önce secenekleri_getir aracını listedeki bütün yolcular için bir kez çağır, sonra karar ver.
 - gece_aktarmada=true olan uçuşta yolcu geceyi aktarma yerinde geçirir. Öneri böyleyse ve aynı varis_gunu ile varan, \
 gece_aktarmada=false bir seçenek varsa onu seç; bu kural erken varıştan önce gelir. Yoksa öneriyi bırak ve gerekçede geceyi aktarmada geçireceğini yaz.
+- Bir yolcuda "Kod daha uygun uçuş buldu" yazıyorsa o uçuşu seç ve nedenini gerekçede söyle.
 - Tek başına seyahat eden çocuk: aktarmasız uçuş ve planlanan gün varış daha uygundur.
 - Hareket kabiliyeti kısıtlı yolcu: aktarma varsa 90 dakikadan kısa olmasın, aktarmasız uçuş daha uygundur.
 - Bunların dışında önerilen uçuş uygunsa değiştirme (secenek=0). Az bir iyileşme için yolcuyu saatlerce geç vardırma.
-- Kararından sonra yolcu ilk plandan 5 saat ya da daha geç varıyorsa ne kadar geç vardığını gerekçede yaz.
+- Kararından sonra yolcu ilk plandan 5 saat ya da daha geç varıyorsa ne kadar geç vardığını gerekçede yaz. \
+Gecikmeyi uygun olmanın nedeni gibi yazma: "Aktarmasız uçuyor, ancak 6 saat geç varıyor." gibi.
 - Gerekçe: çalışanın okuyacağı tek kısa Türkçe cümle. Kararı neye dayandırdığını yaz: aktarma, bekleme, varış saati \
 ya da gece kalma. Yalnızca "uygundur" yazma, alan adı (gece_aktarmada gibi) \
 ya da seçenek numarası yazma; çalışan bunları görmüyor.
@@ -336,17 +342,8 @@ SECENEK_ARACI = arac(
 )
 
 
-def varis_gunu(y: Satir, varis: datetime) -> str:
-    gun = (varis.astimezone(TURKIYE).date() - y["planlanan_varis"].astimezone(TURKIYE).date()).days
-    return "planlanan gün" if gun <= 0 else f"planlanandan {gun} gün geç"
-
-
 def gec_varis(y: Satir, varis: datetime | None) -> int:
     return max(0, round((varis - y["planlanan_varis"]).total_seconds() / 60)) if varis else 0
-
-
-def oneri_mi(y: Satir, s: Satir) -> bool:
-    return bool(s["varis"] == y["yeni_varis"] and s["kalkis"] == y["yeni_kalkis"])
 
 
 def yerlestirme_ajani(
@@ -404,6 +401,12 @@ def yerlestirme_ajani(
             if y["yeni_ucuslar"]
             else "Uygun uçuş bulunamadı."
         )
+        + (
+            f" Kod daha uygun uçuş buldu: {k['secilen']['ucuslar']}, "
+            f"{saat(datetime.fromisoformat(k['secilen']['varis']))} varış. {k['metin']}"
+            if (k := y.get("kod")) and k["secilen"]
+            else ""
+        )
         for y in yolcular
     ]
     istek = YER_ISTEGI.format(yolcular="\n".join(satirlar)) + _duzeltme(hatalar)
@@ -419,24 +422,13 @@ def yerlestirme_ajani(
         if secilen and oneri_mi(nolar[no], secilen):
             secilen, secenek = None, 0  # önerinin kendisini seçmiş
         son_hali = secilen or next((x for x in liste if oneri_mi(nolar[no], x)), None)
-        gecesiz = None
-        if son_hali and son_hali["gece_aktarma"]:
-            gun = varis_gunu(nolar[no], son_hali["varis"])
-            gecesiz = next(
-                (
-                    i
-                    for i, x in enumerate(liste, 1)
-                    if not x["gece_aktarma"] and varis_gunu(nolar[no], x["varis"]) == gun
-                ),
-                None,
-            )
         sonuc[str(no)] = {
             "icin": [
                 nolar[no]["yeni_ucuslar"],
                 nolar[no]["yeni_kalkis"] and nolar[no]["yeni_kalkis"].isoformat(),
             ],
             "bakti": no in gorulen,
-            "gecesiz_secenek": gecesiz,
+            "daha_uygun": son_hali and daha_uygun(nolar[no], liste, son_hali),
             "gece_aktarma": son_hali is not None and son_hali["gece_aktarma"],
             "aktarmali": son_hali is not None and son_hali["aktarma_dk"] is not None,
             "gec_dk": gec_varis(nolar[no], varis),
@@ -467,8 +459,8 @@ def yer_denetle(cevap: Satir) -> str | None:
         return "Yolculuk aktarmalı, aktarmasız yazdın."
     if cevap["gec_gun"] and re.search(r"aynı gün(?!.*\byok)", cevap["gerekce"], re.IGNORECASE):
         return "Yolcu planlanan günden sonra varıyor, aynı gün yazdın."
-    if n := cevap["gecesiz_secenek"]:
-        return f"Seçtiğin uçuş yolcuyu gece aktarmada bekletiyor; aynı gün varan ve geceyi geçirtmeyen {n}. seçeneği atladın."
+    if uygun := cevap.get("daha_uygun"):
+        return f"Aynı gün varan daha uygun bir uçuş var, {uygun[0]}. seçeneği atladın. {uygun[1]}"
     if cevap["gece_aktarma"] and "gece" not in cevap["gerekce"].lower():
         return "Yolcu geceyi aktarma yerinde geçiriyor, bunu yazmadın."
     if (gec := cevap.get("gec_dk", 0)) >= 300 and not re.search(
@@ -614,6 +606,34 @@ def mesaj_denetle(metin: str, grup: str) -> str | None:
     if len(metin) > 900:
         return "Mesaj çok uzun."
     return None
+
+
+HAZIR_YER = {
+    "yeni_ucus": "{uçuş_no} uçuşunuz iptal edildi. Yeni uçuşunuz {yeni_uçuş}: {yeni_kalkış} kalkış, {yeni_varış} varış.",
+    "yer_yok": "{uçuş_no} uçuşunuz iptal edildi. Yeni uçuş henüz bulunamadı, çalışanımız sizi arayacak.",
+    "yeni_aktarma": "Uçuşunuz geciktiği için aktarma uçuşunuz değişti. "
+    "Yeni aktarma uçuşunuz {yeni_uçuş}: {yeni_kalkış} kalkış, {yeni_varış} varış.",
+    "aktarma_yok": "{uçuş_no} uçuşunuz geciktiği için aktarma uçuşunuzu kaçırıyorsunuz. "
+    "Yenisi henüz bulunamadı, çalışanımız sizi arayacak.",
+    "ayni_ucus": "{uçuş_no} uçuşunuz gecikiyor. Yeni kalkış zamanı: {yeni_kalkış}.",
+}
+HAZIR_TAZMINAT = {
+    "var": "{tazminat} tazminat hakkınız var, başvurmanız gerekmez.",
+    "yok": "",
+    "inceleniyor": "Tazminat hakkınızı inceliyoruz, başvurmanız gerekmez.",
+}
+HAZIR_EK = {
+    "iade": "İsterseniz bilet ücretinizi geri alabilirsiniz.",
+    "konaklama": "Oteliniz ve otele ulaşımınız karşılanıyor.",
+    "ikram": "Beklerken ikramınız: {ikram}.",
+}
+
+
+def hazir_mesaj(grup: str) -> str:
+    """Asistan yazamadığında giden metin. Asistanınkiyle aynı denetimden geçer."""
+    yer, tazminat, *ek = grup.split("|")
+    cumleler = [HAZIR_YER[yer], "Yaşanan aksaklık için özür dileriz.", HAZIR_TAZMINAT[tazminat]]
+    return " ".join(c for c in (*cumleler, *(HAZIR_EK[e] for e in ek)) if c)
 
 
 def mesaj_doldur(metin: str, aksama: Satir, y: Satir) -> str:

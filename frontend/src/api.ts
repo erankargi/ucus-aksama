@@ -29,7 +29,7 @@ export type AksamaOzeti = {
   karar_veren: string | null
 }
 
-export type Secenek = { u1: number; u2: number | null; ucuslar: string; kalkis: string; varis: string; aktarma_dk: number | null }
+export type Secenek = { u1: number; u2: number | null; ucuslar: string; kalkis: string; varis: string; aktarma_dk: number | null; gece_aktarma: boolean }
 
 export type Yol = Pick<Secenek, 'u1' | 'u2' | 'ucuslar' | 'kalkis' | 'varis'>
 
@@ -54,9 +54,16 @@ export type Yolcu = {
   iade: boolean
   incelenmeli: boolean
   mesaj: string | null
+  hazir_metin: boolean
+  bildirim: { durum: 'bekliyor' | 'gonderildi' | 'basarisiz' | 'gecersiz'; deneme: number; hata: string | null } | null
   asistan: { gerekce: string; secilen: Yol | null } | null
   calisan_secti: boolean
   kalan_ucuslar: string | null
+  kacan_aktarma: boolean
+  tazminat_nedeni: string
+  kod: { secilen: Yol | null; metin: string } | null
+  elendi: boolean
+  mesaj_elendi: boolean
 }
 
 export type HakGrubu = {
@@ -68,6 +75,8 @@ export type HakGrubu = {
   iade: boolean
   incelenmeli: boolean
   yeri_degisen: boolean
+  nedenler: string[]
+  elendi: boolean
   asistan: { maddeler: string[]; gerekce: string; uyusuyor: boolean } | null
 }
 
@@ -75,7 +84,44 @@ export type Plan = AksamaOzeti & {
   ozet: { yer_onerilen: number; koltuk_bulunamayan: number; tazminat_avro: number; incelenmesi_gereken: number }
   yolcular: Yolcu[]
   hak_gruplari: HakGrubu[]
-  asistan: { calisiyor: boolean; notlar: string[] }
+  asistan: {
+    calisiyor: boolean
+    notlar: string[]
+    ajanlar: { ad: AjanAdi; durum: AjanDurumu; sure_ms: number | null }[]
+    duzeltilen: number
+    elenen: { ajan: AjanAdi; neden: string; adet: number }[]
+  }
+  izler: Iz[]
+  hazirlayan: string | null
+  kural_kaynagi: string
+  surum: number
+  bildirim: {
+    toplam: number
+    gonderildi: number
+    bekliyor: number
+    yeniden_denenecek: number
+    basarisiz: number
+    gecersiz: number
+    hazir_metin: number
+  } | null
+}
+
+export type Rol = 'operator' | 'amir' | 'izleyici'
+export type Kisi = { kullanici_id: number; ad: string; rol: Rol }
+export const ROL: Record<Rol, string> = { operator: 'Operatör', amir: 'Amir', izleyici: 'İzleyici' }
+
+export type AjanAdi = 'yerlestirme' | 'haklar' | 'mesaj'
+export type AjanDurumu = 'bekliyor' | 'calisiyor' | 'duzeltiyor' | 'bitti' | 'tamam' | 'olmadi' | 'atlandi'
+
+export type Iz = {
+  olay: 'plan' | 'degisiklik' | 'onay' | 'red' | 'eskidi'
+  kim: string | null
+  zaman: string
+  eski_yol: string | null
+  yeni_yol: string | null
+  ayrinti: string | null
+  rezervasyon_id: number | null
+  yolcu: string | null
 }
 
 export type Madde = { madde: string; baslik: string; metin: string }
@@ -99,11 +145,12 @@ export async function api<T>(yol: string, govde?: unknown): Promise<T> {
   } catch {
     throw new ApiHatasi('Sunucuya ulaşılamadı. basla.sh çalışıyor mu?', 0)
   }
+  if (y.status === 401 && yol !== '/giris') dispatchEvent(new Event('oturum-bitti'))
   if (!y.ok) {
     const h = await y.json().catch(() => null)
     throw new ApiHatasi(typeof h?.detail === 'string' ? h.detail : 'Beklenmeyen bir hata oldu.', y.status)
   }
-  return y.json()
+  return y.status === 204 ? (undefined as T) : y.json()
 }
 
 /** Uçuş numaraları her gün tekrar eder; aynı uçuş olması için kalkış da tutmalı. */
@@ -112,6 +159,12 @@ export const suankiMi = (y: Yolcu, s: Yol) =>
 
 /** Yolcunun değişmeyen önceki uçuşu da yazılır: "HV113 + HV108" */
 export const butunYol = (y: Yolcu) => [y.kalan_ucuslar, y.yeni_ucuslar].filter(Boolean).join(' + ')
+
+/** Yolcu ilk planına göre ne kadar geç varır? */
+export function gecikme(y: Yolcu, varis: string) {
+  const dk = Math.round((Date.parse(varis) - Date.parse(y.planlanan_varis)) / 60000)
+  return dk > 0 ? `${sure(dk)} geç` : 'zamanında'
+}
 
 const TR = 'Europe/Istanbul'
 export const saat = (z: string) => new Date(z).toLocaleTimeString('tr-TR', { timeZone: TR, hour: '2-digit', minute: '2-digit' })

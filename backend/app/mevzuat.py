@@ -10,6 +10,7 @@ import oracledb
 from app.veritabani import satirlar
 
 METIN = Path(__file__).resolve().parents[2] / "veri" / "shy-yolcu.txt"
+METIN_KURALI = 2  # metnin karşılığı olan kural_surumu satırı; metin yenilenince bu da değişir
 BOYUT = 768
 
 
@@ -75,6 +76,12 @@ def var_mi(madde: str, gorulen: dict[str, str]) -> bool:
     return (
         bool(bent) and re.search(rf"^{re.escape(bent)}\) ", gorulen.get(fikra, ""), re.MULTILINE) is not None
     )
+
+
+def ayir(madde: str) -> list[str]:
+    """Model iki bendi tek numarada yazabiliyor: "7/1-c-3" → 7/1-c ve 7/1-3. İkisi de ayrıca denetlenir."""
+    fikra, *bentler = madde.split("-")
+    return [f"{fikra}-{b}" for b in bentler] if len(bentler) > 1 else [madde]
 
 
 def vektorle(b: oracledb.Connection, model: Gomucu) -> None:

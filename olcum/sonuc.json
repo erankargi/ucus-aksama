@@ -1,43 +1,46 @@
 {
   "ajanlar": {
     "hak_grubu": 28,
-    "hak_cevabi": 26,
+    "hak_cevabi": 28,
     "kodla_uyusan": 26,
     "mesaj_grubu": 28,
     "mesaj_cevabi": 28,
+    "ozel_toplam": 51,
+    "kodun_baktigi": 51,
     "ozel_yolcu": 48,
-    "ozel_cevabi": 47,
+    "ozel_cevabi": 46,
     "daha_uygunu_olan": 2,
-    "degistirdigi": 1,
-    "geri_cevrilen": 12
+    "kodun_buldugu": 2,
+    "ajanin_buldugu": 2,
+    "geri_cevrilen": 5
   },
   "istekler": [
     {
       "ajan": "haklar",
-      "istek": 72,
-      "hata": 4,
-      "orta_ms": 964,
-      "en_uzun_ms": 12073,
-      "girdi": 117066,
-      "cikti": 4641
+      "istek": 52,
+      "hata": 0,
+      "orta_ms": 665,
+      "en_uzun_ms": 5657,
+      "girdi": 76018,
+      "cikti": 4029
     },
     {
       "ajan": "mesaj",
-      "istek": 18,
-      "hata": 5,
-      "orta_ms": 1758,
-      "en_uzun_ms": 8090,
-      "girdi": 7475,
-      "cikti": 4468
+      "istek": 15,
+      "hata": 4,
+      "orta_ms": 1756,
+      "en_uzun_ms": 4806,
+      "girdi": 6480,
+      "cikti": 4066
     },
     {
       "ajan": "yerlestirme",
-      "istek": 27,
-      "hata": 3,
-      "orta_ms": 1756,
-      "en_uzun_ms": 10946,
-      "girdi": 81536,
-      "cikti": 3219
+      "istek": 23,
+      "hata": 1,
+      "orta_ms": 1046,
+      "en_uzun_ms": 5326,
+      "girdi": 77470,
+      "cikti": 2751
     }
   ]
 }

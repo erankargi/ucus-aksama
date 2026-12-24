@@ -10,6 +10,7 @@ import oracledb
 import pytest
 from fastapi.testclient import TestClient
 
+from app.bildirim import GonderimHatasi
 from app.gemini import AsistanHatasi
 
 TEST = os.environ.get("TEST_KULLANICI", "ucus_test")  # aynı anda çalışan parçalar ayrı kullanıcı alır
@@ -91,9 +92,14 @@ class Kur:
             tur = "gecikme" if gecikme else "iptal"
             return int(c.callfunc("aksama_pkg.planla", oracledb.NUMBER, [ucus, tur, gecikme, neden, zaman]))
 
+    def kisi(self, rol):
+        return self.oku("SELECT kullanici_id FROM kullanici WHERE kullanici_adi = :r", r=rol)[0][
+            "kullanici_id"
+        ]
+
     def onayla(self, aksama):
         with self.b.cursor() as c:
-            c.callproc("aksama_pkg.onayla", [aksama, "Test"])
+            c.callproc("aksama_pkg.onayla", [aksama, self.kisi("amir")])
 
     def oku(self, sorgu, **d):
         from app.veritabani import satirlar
@@ -152,6 +158,18 @@ class SahteModel:
         return Model()
 
 
+class SahteServis:
+    """Mesaj servisinin yerine geçer. `hata(no, deneme)` bir hata dönerse o deneme başarısız olur."""
+
+    def __init__(self):
+        self.gidenler, self.hata = [], None
+
+    def __call__(self, no, deneme, metin):
+        if self.hata and (h := self.hata(no, deneme)):
+            raise GonderimHatasi(*h)
+        self.gidenler.append((no, metin))
+
+
 def kelime_vektoru(metin):
     """Ortak kelimesi çok olan metinler birbirine yakın çıkar."""
     v = [0.001] * 768
@@ -164,9 +182,13 @@ def kelime_vektoru(metin):
 def _api(sema):
     from app.main import app
 
-    app.state.model_yap = SahteModel()
+    app.state.model_yap, app.state.gonder = SahteModel(), SahteServis()
     with TestClient(app) as istemci:
-        istemci.model = app.state.model_yap
+        istemci.model, istemci.servis = app.state.model_yap, app.state.gonder
+        istemci.amir, istemci.izleyici, istemci.yabanci = (TestClient(app) for _ in range(3))
+        for ad, kim in (("operator", istemci), ("amir", istemci.amir), ("izleyici", istemci.izleyici)):
+            y = kim.post("/api/giris", json={"kullanici_adi": ad, "sifre": f"{ad}-deneme"})
+            assert y.status_code == 200
         yield istemci
 
 
@@ -174,6 +196,14 @@ def _api(sema):
 def api(_api):
     _api.model.cevap = None
     _api.model.istekler.clear()
+    _api.servis.hata = None
+    _api.servis.gidenler.clear()
+
+    def karar(aksama_id, ne="onay", surum=None):
+        """Amir planın o anki hâline karar verir."""
+        if surum is None:
+            surum = _api.amir.get(f"/api/aksamalar/{aksama_id}").json().get("surum", 0)
+        return _api.amir.post(f"/api/aksamalar/{aksama_id}/{ne}", json={"surum": surum})
 
     def bekle(aksama_id):
         for _ in range(200):
@@ -183,5 +213,5 @@ def api(_api):
             time.sleep(0.05)
         raise AssertionError("akış bitmedi")
 
-    _api.bekle = bekle
+    _api.bekle, _api.karar = bekle, karar
     return _api

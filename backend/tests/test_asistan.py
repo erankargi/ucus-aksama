@@ -1,13 +1,13 @@
 """Ajanlar ve akış, sahte modelle. Sahte model bilerek yanlış cevap da verir."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app import ajanlar, gemini
-from app.mevzuat import METIN, ara, bol, maddeleriyle, var_mi, vektorle
-from app.plan import gece_var
+from app.mevzuat import METIN, ara, ayir, bol, maddeleriyle, var_mi, vektorle
+from app.plan import daha_uygun, gece_var, tazminat_nedeni
 from tests.conftest import kelime_vektoru
 
 
@@ -109,11 +109,11 @@ def test_uc_ajan_ve_onay(k, api, senaryo):
     assert yolcu(p, senaryo["cocuk"])["yeni_varis"].endswith("22:10:00Z")
     assert yolcu(p, senaryo["cocuk"])["asistan"]["gerekce"], "ajanın önerdiği uçuşta gerekçesi kalır"
     assert len(api.model.istekler) == once
-    assert api.post(f"{adres}/onay", json={"karar_veren": "Amir"}).json()["durum"] == "onaylandi"
+    assert api.karar(p["aksama_id"]).json()["durum"] == "onaylandi"
     assert k.yol(senaryo["cocuk"]) == [senaryo["gelen"], senaryo["gece"]]
     assert k.yol(senaryo["buyuk"]) == [senaryo["gelen"], senaryo["aksam"]]
     k.tutarli()
-    assert api.post(f"{adres}/onay", json={"karar_veren": "Amir"}).status_code == 409
+    assert api.karar(p["aksama_id"]).status_code == 409
 
 
 def test_dolu_ucusa_gecirilemez(k, api, senaryo):
@@ -130,7 +130,7 @@ def test_dolu_ucusa_gecirilemez(k, api, senaryo):
         api.post(adres.replace(str(senaryo["cocuk"]), "1"), json={"u1": senaryo["gece"]}).status_code == 404
     )
     # Hatalı denemeden sonra plan hâlâ onaylanabiliyor
-    assert api.post(f"/api/aksamalar/{p['aksama_id']}/onay", json={"karar_veren": "Amir"}).status_code == 200
+    assert api.karar(p["aksama_id"]).status_code == 200
 
 
 def test_ilk_ucustan_sonraki_gece_bekleme_sayilir(k, api):
@@ -186,6 +186,9 @@ def test_uydurma_cevap_bir_kez_duzelttirilir_sonra_atilir(api, senaryo, bozuk, a
     p = geciktir(api, senaryo["gelen"])
     assert p["hak_gruplari"][0]["asistan"] is None
     assert yolcu(p, senaryo["buyuk"])["mesaj"], "bir ajanın hatası ötekini etkilemez"
+    assert p["hak_gruplari"][0]["elendi"], "ekran cevabın elendiğini söyler"
+    (e,) = p["asistan"]["elenen"]
+    assert (e["ajan"], e["adet"], p["asistan"]["duzeltilen"]) == ("haklar", 1, 0) and alan in e["neden"]
     ilk_istekler = [g[0]["content"][0]["text"] for _, a, g in api.model.istekler if a == "haklar"]
     assert sum("kabul edilmedi" in i and alan in i for i in ilk_istekler) == 2, "tek düzeltme turu, iki adım"
 
@@ -224,10 +227,10 @@ def test_program_kapaninca_akis_kaldigi_yerden_surer(k, api, senaryo):
     """Ajanlar çalışırken kapanan programı taklit eder: plan kayıtlı, akış hiç başlamamış."""
     a = k.planla(senaryo["gelen"], 11)
     k.b.commit()
-    assert api.post(f"/api/aksamalar/{a}/onay", json={"karar_veren": "Amir"}).status_code == 409
+    assert api.karar(a).status_code == 409
     api.app.state.akis.yarim_kalanlari_surdur([a])
     api.bekle(a)
-    assert api.post(f"/api/aksamalar/{a}/onay", json={"karar_veren": "Amir"}).status_code == 200
+    assert api.karar(a).status_code == 200
 
 
 @pytest.mark.parametrize(("grup", "metin", "sorun"), [
@@ -355,7 +358,11 @@ def test_atlanan_grup_yeniden_sorulur(api, senaryo):
         return c
 
     api.model.cevap = eksik
-    assert geciktir(api, senaryo["gelen"])["hak_gruplari"][0]["asistan"]["uyusuyor"]
+    p = geciktir(api, senaryo["gelen"])
+    assert p["hak_gruplari"][0]["asistan"]["uyusuyor"]
+    assert (p["asistan"]["duzeltilen"], p["asistan"]["elenen"]) == (1, [])
+    assert [x["durum"] for x in p["asistan"]["ajanlar"]] == ["tamam"] * 3
+    assert all(x["sure_ms"] is not None for x in p["asistan"]["ajanlar"])
 
 
 def test_ertesi_gun_varana_ayni_gun_denemez():
@@ -365,7 +372,7 @@ def test_ertesi_gun_varana_ayni_gun_denemez():
     c = {
         "bakti": True,
         "gecerli": True,
-        "gecesiz_secenek": None,
+        "daha_uygun": None,
         "gece_aktarma": False,
         "gec_gun": True,
         "gerekce": "Aktarmasız ve aynı gün varıyor.",
@@ -385,7 +392,7 @@ def test_geceyi_aktarmada_geciren_yolcu_belirtilir():
     c = {
         "bakti": True,
         "gecerli": True,
-        "gecesiz_secenek": None,
+        "daha_uygun": None,
         "gece_aktarma": True,
         "gec_gun": True,
         "gerekce": "Aktarma 90 dakikadan uzun, uygundur.",
@@ -464,7 +471,7 @@ def test_eksik_alan_ayni_konusmada_duzelttirilir(api, senaryo):
 
 
 def test_gerekcede_secenek_numarasi_olmaz():
-    c = {"bakti": True, "gecerli": True, "gecesiz_secenek": None, "gece_aktarma": False, "gec_gun": False}
+    c = {"bakti": True, "gecerli": True, "daha_uygun": None, "gece_aktarma": False, "gec_gun": False}
     for g in ("4 numaralı seçenek uygun.", "2. seçenek daha iyi."):
         assert "numarası" in ajanlar.yer_denetle({**c, "gerekce": g})
     assert ajanlar.yer_denetle({**c, "gerekce": "Aktarma 95 dakika, başka seçenek daha geç varıyor."}) is None
@@ -482,7 +489,7 @@ def test_uc_saatten_gec_varana_az_denemez(gerekce, sorun):
     c = {"maddeler": ["7/3"], "uydurma": [], "gerekce": gerekce, "uygun": not sorun}
     y = {"tazminat_madde": "7/3, 8/1", "tazminat_avro": 100, "indirimli_avro": None, "gec_varis_dk": 200}
     assert ("3 saat 20 dakika" in (ajanlar.hak_denetle(c, y) or "")) is sorun
-    assert ajanlar.hak_denetle(c, y | {"tazminat_madde": None, "tazminat_avro": 0}) is None
+    assert ajanlar.hak_denetle(c, y | {"tazminat_madde": "7/3", "tazminat_avro": 0}) is None
 
 
 @pytest.mark.parametrize(("kod", "yazilan", "uyar"), [
@@ -492,8 +499,9 @@ def test_uc_saatten_gec_varana_az_denemez(gerekce, sorun):
     ("6/2, 8/1", ["6/2-3", "8/1-b"], True),
     ("7/3, 8/1", ["7/3", "8/1"], True),
     ("7/3, 8/1", ["8/1"], False),
-    (None, ["7/1-3"], True),
-    (None, ["6/4"], False),
+    ("7/3", ["7/3"], True),
+    (None, ["7/3"], True),  # eski planların kaydı
+    ("7/3", ["7/1-3"], False),  # hizmet kuralı tazminatın neden doğmadığını açıklamaz
 ])  # fmt: skip
 def test_kodla_uyusma_bende_bakar(kod, yazilan, uyar):
     c = {"uygun": True, "maddeler": yazilan}
@@ -502,7 +510,7 @@ def test_kodla_uyusma_bende_bakar(kod, yazilan, uyar):
 
 
 def test_aktarmali_ucusa_aktarmasiz_denemez():
-    c = {"bakti": True, "gecerli": True, "gecesiz_secenek": None, "gece_aktarma": False, "gec_gun": False}
+    c = {"bakti": True, "gecerli": True, "daha_uygun": None, "gece_aktarma": False, "gec_gun": False}
     c |= {"aktarmali": True, "gerekce": "Geceyi yolda geçirmemesi için aktarmasız bir uçuş seçildi."}
     assert "aktarmalı" in ajanlar.yer_denetle(c)
     assert ajanlar.yer_denetle(c | {"aktarmali": False}) is None
@@ -510,7 +518,7 @@ def test_aktarmali_ucusa_aktarmasiz_denemez():
 
 
 def test_uzun_gecikme_gerekcede_yazmali():
-    c = {"bakti": True, "gecerli": True, "gecesiz_secenek": None, "gece_aktarma": False, "gec_gun": False}
+    c = {"bakti": True, "gecerli": True, "daha_uygun": None, "gece_aktarma": False, "gec_gun": False}
     c |= {"gec_dk": 1035, "gerekce": "Önerilen uçuş çocuk için uygundur ve aktarmasızdır."}
     assert "17 saat 15 dakika geç" in ajanlar.yer_denetle(c)
     assert ajanlar.yer_denetle(c | {"gec_dk": 299}) is None
@@ -552,3 +560,93 @@ def test_sureler_saatle_yazilir():
         "1 saat",
         "5 saat 20 dakika",
     ]
+
+
+def test_ozel_yolcularin_hepsine_kod_bakar(k, api):
+    """Dokuz çocuk, ajanın sınırı sekiz. İlk öneri geceyi aktarmada geçirtiyor, aynı gün varan aktarmasız uçuş var."""
+    u = k.ucus("ESB", "TZX", "2033-01-01 10:00", koltuk=9)
+    k.ucus("ESB", "IST", "2033-01-01 14:00", 60, koltuk=9)
+    k.ucus("IST", "TZX", "2033-01-02 05:00", 120, koltuk=9)
+    dogrudan = k.ucus("ESB", "TZX", "2033-01-02 14:00", 120, koltuk=9)
+    cocuklar = [k.yolcu(u, ihtiyac="yalniz_cocuk") for _ in range(9)]
+    k.b.commit()
+    a = api.post("/api/aksamalar", json={"ucus_id": u, "tur": "iptal", "neden": "teknik"}).json()["aksama_id"]
+    p = api.bekle(a)
+    assert {x["durum"] for x in p["asistan"]["ajanlar"]} == {"olmadi"}, "Gemini kapalı"
+    assert [y["kod"]["secilen"]["u1"] for y in p["yolcular"]] == [dogrudan] * 9
+    assert "geceyi aktarma yerinde geçirmez" in p["yolcular"][0]["kod"]["metin"]
+
+    api.model.cevap = iyi
+    assert api.post(f"/api/aksamalar/{a}/asistan").status_code == 200
+    p = api.bekle(a)
+    assert sum(y["asistan"] is not None for y in p["yolcular"]) == ajanlar.EN_FAZLA_OZEL
+    assert all(y["kod"] for y in p["yolcular"])
+    istek = next(g for _, ad, g in api.model.istekler if ad == "yerlestirme")[0]["content"][0]["text"]
+    assert istek.count("Kod daha uygun uçuş buldu:") == ajanlar.EN_FAZLA_OZEL
+
+    adres = f"/api/aksamalar/{a}/yolcular/{cocuklar[0]}"
+    assert api.post(adres, json={"u1": dogrudan}).status_code == 200
+    p = api.bekle(a)
+    assert yolcu(p, cocuklar[0])["kod"] == {
+        "secilen": None,
+        "metin": "Aktarmasız uçuyor.",
+    }
+    assert [(i["olay"], i["kim"], i["yolcu"], i["rezervasyon_id"]) for i in p["izler"]] == [
+        ("plan", "Deneme Operatörü", None, None), ("degisiklik", "Deneme Operatörü", "Test Yolcu", cocuklar[0]),
+    ]  # fmt: skip
+
+
+def test_hareket_kisitliya_rahat_aktarma_aranir():
+    def yol(varis, aktarma, gece=False):
+        return {"varis": datetime(2032, 1, 1, varis, tzinfo=UTC), "aktarma_dk": aktarma, "gece_aktarma": gece}
+
+    y = {"ozel_ihtiyac": "hareket_kisitli", "planlanan_varis": datetime(2032, 1, 1, 8, tzinfo=UTC)}
+    yollar = [yol(10, 60), yol(12, 90), yol(14, None)]
+    assert daha_uygun(y, yollar, yollar[0]) == (2, "Bu uçuşla aktarma için 90 dakikası olur.")
+    assert daha_uygun(y, yollar, yollar[1]) is None
+    assert daha_uygun(y | {"ozel_ihtiyac": "yalniz_cocuk"}, yollar, yollar[0]) is None
+    assert daha_uygun(y, [yollar[0], yol(23, 120)], yollar[0]) is None, "Türkiye'de ertesi gün varıyor"
+    # Geceden kurtaran ama aktarması kısa uçuş, geceyi geçirtenden iyidir
+    assert daha_uygun(y, [yol(10, 300, True), yol(12, 60)], yol(10, 300, True)) == (
+        2, "Bu uçuşla geceyi aktarma yerinde geçirmez.")  # fmt: skip
+
+
+def test_bitisik_yazilan_bentler_ayrilir():
+    assert [ayir(m) for m in ("7/1-c-3", "7/1-c", "8/1", "4/1-ğ")] == [
+        ["7/1-c", "7/1-3"],
+        ["7/1-c"],
+        ["8/1"],
+        ["4/1-ğ"],
+    ]
+    p = {p.madde: p.metin for p in bol(METIN.read_text(encoding="utf-8"))}
+    assert all(var_mi(m, {"7/1": p["7/1"]}) for m in ayir("7/1-c-3"))
+    assert not all(var_mi(m, {"7/1": p["7/1"]}) for m in ayir("7/1-c-9")), "uydurma bent yine geçmez"
+
+
+@pytest.mark.parametrize(("aksama", "yolcu_", "beklenen"), [
+    (("iptal", "hava", 0), ("6/4", 0, 300), "Kötü hava olağanüstü hâl"),
+    (("iptal", "teknik", 20), ("6/2-1", 0, 300), "En az 14 gün önce"),
+    (("iptal", "teknik", 0), ("6/2, 8/1", 100, 300), "2 saatten fazla geç varıyor: iç hatta 100 avro"),
+    (("iptal", "teknik", 8), ("6/2, 8/1", 100, 300), "4 saatten fazla geç varıyor"),
+    (("iptal", "teknik", 0), ("6/2, 8/1", 100, None), "yeni uçuş bulunamadı"),
+    (("gecikme", "teknik", 0), ("7/3, 8/1", 100, 200), "en az 3 saat geç varıyor: iç hatta 100 avro"),
+    (("gecikme", "teknik", 0), (None, 0, 100), "3 saatten az"),
+    (("gecikme", "teknik", 0), (None, None, None), "sen incele"),
+    (("gecikme", "hava", 0), (None, 0, 300), "yalnızca teknik ve operasyonel"),
+])  # fmt: skip
+def test_tazminat_nedeni(aksama, yolcu_, beklenen):
+    an = datetime(2032, 1, 30, tzinfo=UTC)
+    a = {
+        "gecikme_siniri_dk": 180,
+        "tur": aksama[0],
+        "neden": aksama[1],
+        "kalkis": an,
+        "bildirim_zamani": an - timedelta(days=aksama[2]),
+    }
+    y = {
+        "tazminat_madde": yolcu_[0],
+        "tazminat_avro": yolcu_[1],
+        "yeni_varis": yolcu_[2] and an,
+        "ic_hat": True,
+    }
+    assert beklenen in tazminat_nedeni(a, y)

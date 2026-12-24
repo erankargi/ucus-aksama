@@ -10,7 +10,7 @@ from pathlib import Path
 
 import oracledb
 from app import ajanlar, mevzuat
-from app.akis import Akis
+from app.akis import Akis, ozel_yolcular
 from app.gemini import Gemini
 from app.kur import deneme_kullanicisi, kur, sifirla
 from app.plan import plan_oku, secenekleri_oku
@@ -108,7 +108,7 @@ def senaryo_olc(havuz: oracledb.ConnectionPool, akis: Akis, s: tuple, okunacak: 
         sys.exit("Gemini'nin günlük sınırı doldu; ölçüm yarım kaldı, eski sonuç dosyaları değişmedi.")
     haklar = ajanlar.grupla(p["yolcular"], ajanlar.hak_grubu)
     mesajlar = ajanlar.grupla(p["yolcular"], ajanlar.mesaj_grubu)
-    ozel = [y for y in p["yolcular"] if y["ozel_ihtiyac"] != "yok" and y["durum"]][: ajanlar.EN_FAZLA_OZEL]
+    ozel = akis._sorulacak_ozel(durum, p)
 
     okunacak.append(f"## {ajanlar.aksama_metni(p)} (plan {no})")
     for d in akis.graf.get_state_history(akis._ayar(no)):
@@ -133,9 +133,11 @@ def senaryo_olc(havuz: oracledb.ConnectionPool, akis: Akis, s: tuple, okunacak: 
     for g, uyeler in mesajlar.items():
         c = durum["mesaj"]["cevaplar"].get(g)
         okunacak.append(f"- **Mesaj** `{g}`:\n\n  > {c and ajanlar.mesaj_doldur(c['metin'], p, uyeler[0])}\n")
-    # Öneri geceyi aktarmada geçirtiyorsa ve aynı gün varan gecesiz bir seçenek varsa ajan onu buluyor mu?
-    gerekir = degisti = 0
-    for y in ozel:
+    # Öneri geceyi aktarmada geçirtiyorsa ve aynı gün varan gecesiz bir seçenek varsa kod ve ajan onu buluyor mu?
+    # Kodun kendi işlevi kullanılmaz, burada ayrıca hesaplanır.
+    gerekir = kod_buldu = degisti = 0
+    hepsi = ozel_yolcular(p)
+    for y in hepsi:
         with islem(havuz) as b:
             secenek = secenekleri_oku(b, no, y["rezervasyon_id"])
         oneri = next(
@@ -146,6 +148,7 @@ def senaryo_olc(havuz: oracledb.ConnectionPool, akis: Akis, s: tuple, okunacak: 
         gun = ajanlar.varis_gunu(y, y["yeni_varis"])
         if any(not x["gece_aktarma"] and ajanlar.varis_gunu(y, x["varis"]) == gun for x in secenek):
             gerekir += 1
+            kod_buldu += bool(durum["kod"][str(y["rezervasyon_id"])]["secilen"])
             c = durum["yerlestirme"]["cevaplar"].get(str(y["rezervasyon_id"]))
             degisti += bool(c and c["secilen"])
             okunacak.append(f"- Daha uygunu olabilir: {y['rezervasyon_id']} {oneri['aktarma_dk']} dk, "
@@ -157,10 +160,13 @@ def senaryo_olc(havuz: oracledb.ConnectionPool, akis: Akis, s: tuple, okunacak: 
         "kodla_uyusan": sum(g in cevap and ajanlar.kodla_uyusuyor(cevap[g], y[0]) for g, y in haklar.items()),
         "mesaj_grubu": len(mesajlar),
         "mesaj_cevabi": sum(g in durum["mesaj"]["cevaplar"] for g in mesajlar),
+        "ozel_toplam": len(hepsi),
+        "kodun_baktigi": sum(str(y["rezervasyon_id"]) in durum["kod"] for y in hepsi),
         "ozel_yolcu": len(ozel),
         "ozel_cevabi": sum(str(y["rezervasyon_id"]) in durum["yerlestirme"]["cevaplar"] for y in ozel),
         "daha_uygunu_olan": gerekir,
-        "degistirdigi": degisti,
+        "kodun_buldugu": kod_buldu,
+        "ajanin_buldugu": degisti,
         "geri_cevrilen": durum["geri_cevrilen"],
     }
 

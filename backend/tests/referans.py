@@ -79,18 +79,19 @@ def hesapla(d, iptal_mi, bozuk, gecikme, havayolu_kusuru, bildirim):
             para = tutar if havayolu_kusuru and gec_dk is not None and gec_dk >= 180 else 0
             iade = para > 0 or gecikme >= 300
             if havayolu_kusuru and gec_dk is None:
-                para, inceleme = None, True
+                para, inceleme, iade = None, True, True
             ikram_siniri = 120 if kacan else d.sinif(f["nereden"], f["nereye"])[1]
         yari = para / 2 if para and yeni_ucus and gec_dk is not None and gec_dk <= sinir else None
         if not iptal_mi and kacan and gecikme >= d.sinif(f["nereden"], f["nereye"])[1]:
             bekleme = max(bekleme or 0, gecikme)  # ilk uçuşu da bekledi
-        ikram = None
-        if bekleme is not None and bekleme >= ikram_siniri:
+        yersiz = yeni_ucus and yv is None  # üç gün içinde yer yok: geceyi de geçirecek
+        ikram = "içecek, yemek, ara yemek" if yersiz else None
+        if not yersiz and bekleme is not None and bekleme >= ikram_siniri:
             ikram = (
                 "içecek" + (", yemek" if bekleme >= 180 else "") + (", ara yemek" if bekleme >= 300 else "")
             )
         tr = 3 * timedelta(hours=1)
-        otel = yk is not None and (yk + tr).date() > (eski + tr).date()
+        otel = yersiz or (yk is not None and (yk + tr).date() > (eski + tr).date())
         if not iptal_mi:
             otel = otel or (kalkis[bozuk] + tr).date() > (f["kalkis"] + tr).date()
         for once, sonra in zip(yeni, yeni[1:], strict=False):  # aktarmada gece: saat saat 03.00'e bak

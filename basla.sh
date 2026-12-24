@@ -29,4 +29,5 @@ cd backend || exit 1
 .venv/bin/python -m app.kur || exit 1
 .venv/bin/python -m app.veri 2> /dev/null
 echo "Uygulama: http://localhost:$PORT   (sonra Oracle'ı kapatmak için: bash scripts/kapat.sh)"
+echo "Deneme hesapları: veri/deneme_hesaplari.csv"
 exec .venv/bin/uvicorn app.main:app --port "$PORT" --log-level warning

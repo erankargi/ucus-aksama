@@ -48,6 +48,8 @@ def ornek_uret(b: oracledb.Connection, adet: int, tohum: int = 7) -> None:
     with b.cursor() as c:
         c.execute("SELECT ucus_id, kalkis FROM ucus ORDER BY ucus_id")
         ucuslar = c.fetchall()
+        c.execute("SELECT kullanici_id FROM kullanici WHERE rol = 'amir'")
+        ((amir, *_), *_) = c.fetchall()
         for ucus, kalkis in r.sample(ucuslar, adet):
             iptal = r.random() < 0.25
             gecikme = None if iptal else r.choice([30, 45, 60, 90, 120, 180, 240, 320])
@@ -57,7 +59,7 @@ def ornek_uret(b: oracledb.Connection, adet: int, tohum: int = 7) -> None:
                 oracledb.NUMBER,
                 [ucus, "iptal" if iptal else "gecikme", gecikme, neden, kalkis - timedelta(hours=3)],
             )
-            c.callproc("aksama_pkg.onayla", [no, "Örnek"])
+            c.callproc("aksama_pkg.onayla", [no, amir])
     b.commit()
 
 

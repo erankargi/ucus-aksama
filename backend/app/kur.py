@@ -7,6 +7,7 @@ from pathlib import Path
 
 import oracledb
 
+from app.giris import deneme_hesaplari
 from app.mevzuat import yukle
 from app.veritabani import ayarlar
 
@@ -61,6 +62,7 @@ def kur(b: oracledb.Connection) -> None:
         if hatalar := c.fetchall():
             raise RuntimeError("PL/SQL derlenmedi:\n" + "\n".join(f"{a}:{s} {m}" for a, s, m in hatalar))
     yukle(b)
+    deneme_hesaplari(b)
     b.commit()
 
 

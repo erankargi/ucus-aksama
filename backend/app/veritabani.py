@@ -20,7 +20,9 @@ def ayarlar() -> dict[str, Any]:
 
 
 def havuz_ac() -> oracledb.ConnectionPool:
-    return oracledb.create_pool(**ayarlar(), min=1, max=10, increment=1)
+    return oracledb.create_pool(
+        **ayarlar(), min=1, max=10, increment=1, getmode=oracledb.POOL_GETMODE_TIMEDWAIT, wait_timeout=15_000
+    )
 
 
 @contextmanager

@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 import oracledb
 import pytest
 
+from app.plan import plan_oku
+
 
 @pytest.mark.parametrize(
     ("nereye", "tutar"), [("ADB", 100), ("ATH", 250), ("LHR", 400), ("JFK", 600), ("CDG", 400), ("FCO", 250)]
@@ -167,3 +169,121 @@ def test_yeni_gecikme_eski_taslagi_gecersiz_kilar(k):
     a = k.planla(gelen, 30)
     k.planla(gelen, 45)
     hata(k, 20010, lambda: k.onayla(a))
+
+
+@pytest.mark.parametrize(("gecikme", "neden", "tutar", "iade"), [
+    (None, "teknik", 100, True), (None, "hava", 0, True), (60, "teknik", None, True), (60, "hava", 0, False),
+])  # fmt: skip
+def test_yer_bulunamayan_yolcu_da_hizmet_alir(k, gecikme, neden, tutar, iade):
+    """Üç gün içinde yer yok: en az bir gece bekleyecek, yemek ve otel hakkı var (madde 10/1)."""
+    if gecikme:
+        bozulan = k.ucus("ADB", "IST", "2030-07-01 08:00", 60)
+        y = k.yolcu(bozulan, k.ucus("IST", "TZX", "2030-07-01 10:10"))
+    else:
+        bozulan = k.ucus("IST", "TZX", "2030-07-01 10:00")
+        y = k.yolcu(bozulan)
+    a = k.planla(bozulan, gecikme, neden)
+    assert k.oku("SELECT durum FROM yerlestirme WHERE aksama_id = :a", a=a) == [{"durum": "koltuk_yok"}]
+    h = k.hak(a, y)
+    assert (h["ikram"], h["konaklama"]) == ("içecek, yemek, ara yemek", True)
+    assert (h["tazminat_avro"], h["iade"]) == (tutar, iade)
+
+
+def test_denetim_izi_silinemez(k):
+    u = k.ucus("IST", "ADB", "2030-08-01 10:00")
+    ilk, ikinci = k.ucus("IST", "ADB", "2030-08-01 12:00"), k.ucus("IST", "ADB", "2030-08-01 15:00")
+    y = k.yolcu(u)
+    eski = k.planla(u)
+    a = k.planla(u)
+    with k.b.cursor() as c:
+        c.callproc("aksama_pkg.yolcu_degistir", [a, y, ikinci, None, k.kisi("operator")])
+    k.onayla(a)
+    izler = k.oku("SELECT * FROM denetim_izi WHERE aksama_id IN (:e, :a) ORDER BY iz_id", e=eski, a=a)
+    assert [(i["aksama_id"], i["olay"], i["kim"]) for i in izler] == [
+        (eski, "plan", None), (eski, "eskidi", None), (a, "plan", None), (a, "degisiklik", "Deneme Operatörü"), (a, "onay", "Deneme Amiri"),
+    ]  # fmt: skip
+    assert (izler[3]["rezervasyon_id"], izler[3]["eski_yol"], izler[3]["yeni_yol"]) == (
+        y,
+        f"T{ilk}",
+        f"T{ikinci}",
+    )
+    assert izler[4]["ayrinti"] == (
+        "1 yolcuya yeni uçuş, 0 yolcuya yer yok, 100 avro tazminat. Maddeler: 6/1, 9/1, 10/1; 6/2, 8/1"
+    )
+    for deyim in (
+        "UPDATE denetim_izi SET kim = 'Başkası'",
+        "DELETE FROM denetim_izi",
+        "UPDATE kural_surumu SET ic_hat_avro = 1",
+        "DELETE FROM kural_surumu",
+    ):
+        with k.b.cursor() as c:
+            hata(k, 5715, lambda c=c, d=deyim: c.execute(d))
+
+
+@pytest.mark.parametrize(("gun", "neden", "gecikme", "tutar", "madde", "kural"), [
+    ("2024-12-09", "teknik", 240, 0, None, 1),       # 7/3 daha yoktu: gecikmeye tazminat yok
+    ("2024-12-10", "teknik", 240, 100, "7/3, 8/1", 2),
+    ("2024-12-10", "teknik", 179, 0, "7/3", 2),
+    ("2024-12-09", "teknik", None, 100, "6/2, 8/1", 1),  # iptal tazminatı eskiden de vardı
+])  # fmt: skip
+def test_ucus_gunundeki_kural_uygulanir(k, gun, neden, gecikme, tutar, madde, kural):
+    u = k.ucus("IST", "ADB", f"{gun} 10:00")
+    y = k.yolcu(u)
+    a = k.planla(u, gecikme, neden)
+    h = k.hak(a, y)
+    assert (h["tazminat_avro"], h["tazminat_madde"]) == (tutar, madde)
+    assert k.oku("SELECT kural_no FROM aksama WHERE aksama_id = :a", a=a) == [{"kural_no": kural}]
+
+
+def test_kural_turkiye_gunune_gore_ve_bosluk_olmaz(k):
+    """9 Aralık 21.30 UTC, Türkiye'de 10 Aralık 00.30. 2012'den önce kural yok."""
+    u = k.ucus("IST", "ADB", "2024-12-09 21:30")
+    y = k.yolcu(u)
+    assert k.hak(k.planla(u, 180), y)["tazminat_avro"] == 100
+    hata(k, 20003, lambda: k.planla(k.ucus("IST", "ADB", "2011-12-30 10:00")))
+
+
+def test_yeni_kural_eski_plani_degistirmez(k):
+    ilk, sonra = k.ucus("IST", "ADB", "2039-12-31 10:00"), k.ucus("IST", "ADB", "2040-06-01 10:00")
+    yeni = k.ucus("IST", "ADB", "2040-01-02 10:00")
+    y1, y2 = k.yolcu(ilk), k.yolcu(sonra)
+    a1 = k.planla(ilk)
+    with k.b.cursor() as c:
+        c.execute("INSERT INTO kural_surumu VALUES (3, DATE '2040-01-01', 'deneme', 150, 300, 500, 700, 120)")
+        c.callproc("aksama_pkg.yolcu_degistir", [a1, y1, yeni, None, k.kisi("operator")])
+    assert k.hak(a1, y1)["tazminat_avro"] == 100, "plan hangi kuralla başladıysa onunla kalır"
+    a2 = k.planla(sonra, 120)
+    assert k.hak(a2, y2)["tazminat_avro"] == 150
+    # Yönetmelik metni 2 numaralı kuralın. İleri tarihli kuralın eklenmesi bugünkü planları etkilemez
+    assert (plan_oku(k.b, a1)["metin_uygun"], plan_oku(k.b, a2)["metin_uygun"]) == (True, False)
+
+
+def test_yetkiyi_oracle_da_denetler(k):
+    """API atlanıp paket doğrudan çağrılsa da rol sorulur; planı hazırlayan ya da değiştiren onaylayamaz."""
+    u = k.ucus("IST", "ADB", "2030-09-01 10:00")
+    yeni, y = k.ucus("IST", "ADB", "2030-09-01 15:00"), k.yolcu(u)
+    operator, amir, izleyici = (k.kisi(r) for r in ("operator", "amir", "izleyici"))
+
+    def cagir(ad, *deger):
+        with k.b.cursor() as c:
+            c.callproc(f"aksama_pkg.{ad}", deger)
+
+    def planla(kim):
+        with k.b.cursor() as c:
+            return int(c.callfunc("aksama_pkg.planla", oracledb.NUMBER,
+                                  [u, "iptal", None, "teknik", datetime(2030, 9, 1), kim]))  # fmt: skip
+
+    hata(k, 20030, lambda: planla(amir))
+    a = planla(operator)
+    for kim in (operator, izleyici, None, 999999):
+        hata(k, 20030, lambda kim=kim: cagir("onayla", a, kim))
+        hata(k, 20030, lambda kim=kim: cagir("reddet", a, kim))
+    for kim in (amir, izleyici, None):
+        hata(k, 20030, lambda kim=kim: cagir("yolcu_degistir", a, y, yeni, None, kim))
+    with k.b.cursor() as c:  # operatör terfi etti: kendi hazırladığını yine onaylayamaz
+        c.execute("UPDATE kullanici SET rol = 'amir' WHERE kullanici_id = :1", [operator])
+    hata(k, 20031, lambda: cagir("onayla", a, operator))
+    with k.b.cursor() as c:
+        c.execute("UPDATE kullanici SET aktif = FALSE WHERE kullanici_id = :1", [amir])
+    hata(k, 20030, lambda: cagir("onayla", a, amir))
+    assert k.yol(y) == [u]

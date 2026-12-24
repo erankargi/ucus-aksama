@@ -8,4 +8,5 @@ if [ -z "$GEMINI_API_KEY" ] && command -v security > /dev/null; then
 fi
 export GEMINI_API_KEY
 echo "Açılınca adres: http://localhost:${PORT:-8010}   (ilk açılış birkaç dakika sürer)"
+echo "Deneme hesapları: veri/deneme_hesaplari.csv"
 exec docker compose up --build
